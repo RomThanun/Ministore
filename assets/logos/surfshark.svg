@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="ssBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1EC4B6"/>
+      <stop offset="100%" stop-color="#178A9C"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#ssBg)"/>
+  <!-- Iconic Surfshark curved shark fin wave -->
+  <path d="M46.5 15.5c-14.5 2.5-25.5 11.8-29 27.5 6.8-3.5 14.8-4.5 23.2-2.6-4.2-7.8-4-16.2 5.8-24.9z" fill="#FFFFFF"/>
+  <path d="M18 46.5c8.5-3.2 17.8-3.4 28.5-.5-8.2 4.5-19.5 4.5-28.5.5z" fill="#CCFBF1"/>
+</svg>

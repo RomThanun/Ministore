@@ -1,14 +1,12 @@
 // ==========================================================================
 //  ARIYAK STORE - PRODUCTS CATALOG (15 DIGITAL SUBSCRIPTION PRODUCTS)
-//  Clean, Modular, Easy to Edit. Change prices, plans, or icons here!
 // ==========================================================================
 
 const PRODUCTS = [
     {
         id: 'capcut',
         name: 'CapCut Pro VIP',
-        image: 'assets/icons/capcut.svg',
-        fallbackIcon: '🎬',
+        icon: '🎬',
         category: 'creative',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -40,8 +38,7 @@ const PRODUCTS = [
     {
         id: 'gemini',
         name: 'Gemini Advanced',
-        image: 'assets/icons/gemini.svg',
-        fallbackIcon: '💎',
+        icon: '💎',
         category: 'ai',
         tag: 'NEW',
         tagClass: 'tag-new',
@@ -73,8 +70,7 @@ const PRODUCTS = [
     {
         id: 'chatgpt',
         name: 'ChatGPT Plus (GPT-4o)',
-        image: 'assets/icons/chatgpt.svg',
-        fallbackIcon: '🤖',
+        icon: '🤖',
         category: 'ai',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -106,8 +102,7 @@ const PRODUCTS = [
     {
         id: 'claude',
         name: 'Claude Pro (Sonnet 3.5)',
-        image: 'assets/icons/claude.svg',
-        fallbackIcon: '🧠',
+        icon: '🧠',
         category: 'ai',
         tag: 'PRO',
         tagClass: 'tag-pro',
@@ -139,8 +134,7 @@ const PRODUCTS = [
     {
         id: 'canva',
         name: 'Canva Pro',
-        image: 'assets/icons/canva.svg',
-        fallbackIcon: '🎨',
+        icon: '🎨',
         category: 'creative',
         tag: 'NEW',
         tagClass: 'tag-new',
@@ -172,8 +166,7 @@ const PRODUCTS = [
     {
         id: 'midjourney',
         name: 'Midjourney v6.1',
-        image: 'assets/icons/midjourney.svg',
-        fallbackIcon: '🖼️',
+        icon: '🖼️',
         category: 'ai',
         tag: 'PRO',
         tagClass: 'tag-pro',
@@ -204,8 +197,7 @@ const PRODUCTS = [
     {
         id: 'cursor',
         name: 'Cursor Pro AI',
-        image: 'assets/icons/cursor.svg',
-        fallbackIcon: '⚡',
+        icon: '⚡',
         category: 'dev',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -236,8 +228,7 @@ const PRODUCTS = [
     {
         id: 'adobe',
         name: 'Adobe Creative Cloud',
-        image: 'assets/icons/adobe.svg',
-        fallbackIcon: '🅰️',
+        icon: '🅰️',
         category: 'creative',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -269,8 +260,7 @@ const PRODUCTS = [
     {
         id: 'perplexity',
         name: 'Perplexity Pro AI',
-        image: 'assets/icons/perplexity.svg',
-        fallbackIcon: '🔎',
+        icon: '🔎',
         category: 'ai',
         tag: 'NEW',
         tagClass: 'tag-new',
@@ -302,8 +292,7 @@ const PRODUCTS = [
     {
         id: 'elevenlabs',
         name: 'ElevenLabs Voice AI',
-        image: 'assets/icons/elevenlabs.svg',
-        fallbackIcon: '🎙️',
+        icon: '🎙️',
         category: 'ai',
         tag: 'PRO',
         tagClass: 'tag-pro',
@@ -334,8 +323,7 @@ const PRODUCTS = [
     {
         id: 'copilot',
         name: 'GitHub Copilot',
-        image: 'assets/icons/copilot.svg',
-        fallbackIcon: '🐙',
+        icon: '🐙',
         category: 'dev',
         tag: 'NEW',
         tagClass: 'tag-new',
@@ -366,8 +354,7 @@ const PRODUCTS = [
     {
         id: 'youtube',
         name: 'YouTube Premium',
-        image: 'assets/icons/youtube.svg',
-        fallbackIcon: '▶️',
+        icon: '▶️',
         category: 'media',
         tag: 'PRO',
         tagClass: 'tag-pro',
@@ -399,8 +386,7 @@ const PRODUCTS = [
     {
         id: 'netflix',
         name: 'Netflix Premium 4K',
-        image: 'assets/icons/netflix.svg',
-        fallbackIcon: '🍿',
+        icon: '🍿',
         category: 'media',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -432,8 +418,7 @@ const PRODUCTS = [
     {
         id: 'spotify',
         name: 'Spotify Premium',
-        image: 'assets/icons/spotify.svg',
-        fallbackIcon: '🎵',
+        icon: '🎵',
         category: 'media',
         tag: 'HOT',
         tagClass: 'tag-hot',
@@ -465,8 +450,7 @@ const PRODUCTS = [
     {
         id: 'nordvpn',
         name: 'NordVPN Premium',
-        image: 'assets/icons/nordvpn.svg',
-        fallbackIcon: '🛡️',
+        icon: '🛡️',
         category: 'dev',
         tag: 'PRO',
         tagClass: 'tag-pro',

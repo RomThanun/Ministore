@@ -1,0 +1,25 @@
+# Environment & Secrets (NEVER commit real tokens)
+.env
+.env.*
+!.env.example
+
+# SQLite Local Database & WAL Journals
+*.db
+*.db-wal
+*.db-shm
+tubstore.db*
+
+# Python Cache & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Editor / OS Artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

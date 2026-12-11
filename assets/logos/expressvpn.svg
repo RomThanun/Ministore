@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#DA3940"/>
+  <!-- ExpressVPN official winged ribbon/arch emblem -->
+  <path d="M32 13.5c-11.2 0-19.5 8.2-19.5 18.8 0 6.8 3.6 12.8 9.1 16l2.8-5.1c-3.5-2.1-5.8-6-5.8-10.7 0-7.2 5.7-12.9 13.4-12.9s13.4 5.7 13.4 12.9c0 4.7-2.3 8.6-5.8 10.7l2.8 5.1c5.5-3.2 9.1-9.2 9.1-16 0-10.6-8.3-18.8-19.5-18.8z" fill="#FFFFFF"/>
+  <path d="M32 23.2L22.5 46h6.1l3.4-8.8 3.4 8.8h6.1L32 23.2z" fill="#FFFFFF"/>
+</svg>

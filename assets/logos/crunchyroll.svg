@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#F47521"/>
+  <!-- Outer white crescent -->
+  <path d="M34 14c-10.5 0-19 8.5-19 19s8.5 19 19 19c4.4 0 8.5-1.5 11.8-4.1-2.4.7-5 1-7.6.8-8.7-.6-15.4-7.9-15.2-16.6.2-8.7 7.4-15.6 16.1-15.6 2.8 0 5.5.7 7.8 2C43.5 15.6 39 14 34 14z" fill="#FFFFFF"/>
+  <!-- Inner white eye with orange notch -->
+  <circle cx="37.5" cy="33" r="10.5" fill="#FFFFFF"/>
+  <circle cx="41.8" cy="29.5" r="4.2" fill="#F47521"/>
+</svg>

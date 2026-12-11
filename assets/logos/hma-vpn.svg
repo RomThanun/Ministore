@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="hmaBg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#hmaBg)"/>
+  <path d="M32 11l17 6.8v14.5c0 10-7.2 18.2-17 21.2-9.8-3-17-11.2-17-21.2V17.8L32 11z" fill="#1E293B"/>
+  <text x="32" y="36.5" text-anchor="middle" fill="#FCD34D" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="12.5" letter-spacing="0.4">HMA</text>
+</svg>
