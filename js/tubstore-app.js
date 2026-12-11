@@ -317,65 +317,133 @@
     };
 
     // =========================================================================
-    // 5. APPLICATION STATE (PERSISTED IN LOCALSTORAGE)
+    // 5. PERSISTENT PER-USER & ADMIN STORAGE (LOCALSTORAGE + TG CLOUDSTORAGE + SQLITE)
     // =========================================================================
-    const CATALOG_VERSION = '20261211_real_logos_catalog_v7';
-    function loadProductsWithLightDefaults() {
-      if (localStorage.getItem('nexus_catalog_version') !== CATALOG_VERSION) {
-        try {
-          localStorage.setItem('nexus_catalog_version', CATALOG_VERSION);
-          localStorage.setItem('nexus_products', JSON.stringify(DEFAULT_PRODUCTS));
-        } catch (e) {}
-        return DEFAULT_PRODUCTS;
-      }
-      const saved = JSON.parse(localStorage.getItem('nexus_products') || 'null');
-      if (!Array.isArray(saved) || saved.length === 0) return DEFAULT_PRODUCTS;
-      const defaultsById = Object.fromEntries(DEFAULT_PRODUCTS.map(p => [p.id, p]));
-      const merged = saved.map(p => {
-        const def = defaultsById[p.id];
-        if (def) {
-          return {
-            ...def,
-            ...p,
-            shortLabel: def.shortLabel,
-            categoryTag: def.categoryTag,
-            warrantyTag: p.warrantyTag || def.warrantyTag,
-            tileBg: def.tileBg,
-            iconColor: def.iconColor,
-            badgeClass: def.badgeClass,
-            iconSvg: def.iconSvg,
-            featuresKm: def.featuresKm,
-            featuresEn: def.featuresEn,
-            howToUseKm: def.howToUseKm,
-            howToUseEn: def.howToUseEn,
-            warrantyKm: def.warrantyKm,
-            warrantyEn: def.warrantyEn,
-            contactLabelKm: def.contactLabelKm,
-            contactLabelEn: def.contactLabelEn,
-            contactHintKm: def.contactHintKm,
-            contactHintEn: def.contactHintEn,
-            stockCount: p.stockCount !== undefined ? p.stockCount : def.stockCount,
-            plans: (p.plans || def.plans).map((pl, i) => ({ ...(def.plans[i] || {}), ...pl }))
-          };
+    const USER_STORAGE_PREFIX = (tgUser && tgUser.id !== undefined && tgUser.id !== null && String(tgUser.id).trim() !== '')
+      ? `tubstore_u_${String(tgUser.id).trim()}_`
+      : 'tubstore_local_';
+    const STORE_STORAGE_PREFIX = 'tubstore_store_';
+
+    function uKey(name) { return USER_STORAGE_PREFIX + name; }
+    function sKey(name) { return STORE_STORAGE_PREFIX + name; }
+
+    function safeReadRaw(primaryKey, legacyKey) {
+      try {
+        const val = localStorage.getItem(primaryKey);
+        if (val !== null) return val;
+        if (legacyKey) {
+          const legacyVal = localStorage.getItem(legacyKey);
+          if (legacyVal !== null) return legacyVal;
         }
-        return {
-          ...p,
-          iconSvg: (p.iconSvg || '').replace(/\btext-white\b/g, 'text-orange-500')
-        };
+      } catch (e) {}
+      return null;
+    }
+
+    function safeReadJSON(primaryKey, legacyKey, fallback) {
+      const raw = safeReadRaw(primaryKey, legacyKey);
+      if (raw === null || raw === '') return fallback;
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed !== null && parsed !== undefined ? parsed : fallback;
+      } catch (e) {
+        return fallback;
+      }
+    }
+
+    function safeWriteLS(key, value) {
+      try {
+        localStorage.setItem(key, value);
+      } catch (e) {}
+    }
+
+    const CATALOG_SEED_VERSION = '20261211_40items_v1';
+
+    function loadGlobalProfitUsd() {
+      const raw = safeReadRaw(sKey('global_profit_usd'), null);
+      if (raw === null || raw === '') return 0;
+      const num = parseFloat(raw);
+      return Number.isFinite(num) && num >= 0 ? Number(num.toFixed(2)) : 0;
+    }
+
+    function ensurePlanBasePrices(productsList) {
+      if (!Array.isArray(productsList)) return productsList;
+      productsList.forEach(prod => {
+        if (!prod || !Array.isArray(prod.plans)) return;
+        prod.plans.forEach(pl => {
+          if (!pl || typeof pl !== 'object') return;
+          const curPrice = Number(pl.price);
+          if (pl.basePrice === undefined || pl.basePrice === null || !Number.isFinite(Number(pl.basePrice))) {
+            pl.basePrice = Number.isFinite(curPrice) ? Number(curPrice.toFixed(2)) : 0;
+          } else {
+            pl.basePrice = Number(Number(pl.basePrice).toFixed(2));
+          }
+          const rawOrig = pl.origPrice !== undefined && pl.origPrice !== null ? pl.origPrice : pl.originalPrice;
+          if (rawOrig !== undefined && rawOrig !== null && Number(rawOrig) > 0) {
+            if (pl.baseOrigPrice === undefined || pl.baseOrigPrice === null || !Number.isFinite(Number(pl.baseOrigPrice))) {
+              pl.baseOrigPrice = Number(Number(rawOrig).toFixed(2));
+            } else {
+              pl.baseOrigPrice = Number(Number(pl.baseOrigPrice).toFixed(2));
+            }
+          }
+        });
       });
-      const existingIds = new Set(merged.map(p => p.id));
-      DEFAULT_PRODUCTS.forEach(def => {
-        if (!existingIds.has(def.id)) merged.push(def);
+      return productsList;
+    }
+
+    function applyProfitMarkupToProducts(productsList, profitUsd) {
+      const add = Math.max(0, Number(Number(profitUsd || 0).toFixed(2)));
+      ensurePlanBasePrices(productsList);
+      if (!Array.isArray(productsList)) return productsList;
+      productsList.forEach(prod => {
+        if (!prod || !Array.isArray(prod.plans)) return;
+        prod.plans.forEach(pl => {
+          if (!pl || typeof pl !== 'object') return;
+          pl.price = Number((Number(pl.basePrice || 0) + add).toFixed(2));
+          if (pl.baseOrigPrice !== undefined && pl.baseOrigPrice !== null && Number(pl.baseOrigPrice) > 0) {
+            const adjOrig = Number((Number(pl.baseOrigPrice) + add).toFixed(2));
+            pl.origPrice = adjOrig;
+            if ('originalPrice' in pl) pl.originalPrice = adjOrig;
+          }
+        });
       });
-      return merged;
+      return productsList;
+    }
+
+    function cloneDefaultProducts() {
+      return ensurePlanBasePrices(JSON.parse(JSON.stringify(DEFAULT_PRODUCTS)));
+    }
+
+    function loadSavedProducts() {
+      const savedProfit = loadGlobalProfitUsd();
+      const currentSeedVer = safeReadRaw(sKey('catalog_seed_version'), null);
+      if (currentSeedVer !== CATALOG_SEED_VERSION) {
+        const seeded = applyProfitMarkupToProducts(cloneDefaultProducts(), savedProfit);
+        safeWriteLS(sKey('catalog_seed_version'), CATALOG_SEED_VERSION);
+        safeWriteLS(sKey('products'), JSON.stringify(seeded));
+        return seeded;
+      }
+      const raw = safeReadRaw(sKey('products'), 'nexus_products');
+      if (raw === null) {
+        return applyProfitMarkupToProducts(cloneDefaultProducts(), savedProfit);
+      }
+      try {
+        const saved = JSON.parse(raw);
+        if (Array.isArray(saved)) {
+          ensurePlanBasePrices(saved);
+          if (savedProfit > 0) {
+            applyProfitMarkupToProducts(saved, savedProfit);
+          }
+          return saved;
+        }
+      } catch (e) {}
+      return applyProfitMarkupToProducts(cloneDefaultProducts(), savedProfit);
     }
 
     const BASE_ABA_STATIC_KHQR = '00020101021129450016abaakhppxxx@abaa01090108041820208ABA Bank40600006abaP2P0112DFD2EE6CC7F4020901080418203090108041810404Dual5204599953031165802KH5910THANUN ROM6010Phnom Penh6304C6D2';
     const DEFAULT_TEMP_BOT_TOKEN = '';
     const DEFAULT_ADMIN_CHAT_ID = '';
     function loadBotConfig() {
-      let parsed = null;
-      try { parsed = JSON.parse(localStorage.getItem('nexus_bot_cfg') || 'null'); } catch (e) {}
+      const parsed = safeReadJSON(sKey('bot_cfg'), 'nexus_bot_cfg', null);
       if (!parsed || typeof parsed !== 'object') {
         return { token: DEFAULT_TEMP_BOT_TOKEN, chatId: DEFAULT_ADMIN_CHAT_ID, webhookUrl: '', bakongToken: '' };
       }
@@ -402,8 +470,7 @@
     }
 
     function loadKhqrConfig() {
-      let parsed = null;
-      try { parsed = JSON.parse(localStorage.getItem('nexus_khqr_cfg') || 'null'); } catch (e) {}
+      const parsed = safeReadJSON(sKey('khqr_cfg'), 'nexus_khqr_cfg', null);
       if (!parsed || typeof parsed !== 'object') {
         return { baseKhqr: BASE_ABA_STATIC_KHQR, merchantName: 'Tubstore', qrEnabled: false };
       }
@@ -425,8 +492,9 @@
         if (resp.ok && data && typeof data.qr_enabled === 'boolean') {
           if (qrToggleInFlight) return;
           state.khqrConfig.qrEnabled = data.qr_enabled;
-          localStorage.setItem('nexus_khqr_cfg', JSON.stringify(state.khqrConfig));
+          safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
           updateAdminQrToggleUI();
+      updateGlobalProfitUI();
           renderCartItems();
           if (typeof activeProduct !== 'undefined' && activeProduct) {
             renderProductModalContent();
@@ -436,8 +504,7 @@
     }
 
     function loadWalletCfg() {
-      let parsed = null;
-      try { parsed = JSON.parse(localStorage.getItem('nexus_wallet_cfg') || 'null'); } catch (e) {}
+      const parsed = safeReadJSON(sKey('wallet_cfg'), 'nexus_wallet_cfg', null);
       if (!parsed || typeof parsed !== 'object') {
         return { binanceId: '123456789', usdtAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F', supportHandle: '@RomThanun', channelHandle: '@RomThanun' };
       }
@@ -451,51 +518,294 @@
       };
     }
 
-    function loadDefaultBgTheme() {
-      if (localStorage.getItem('nexus_bg_version') !== 'xmas_v1') {
-        try {
-          localStorage.setItem('nexus_bg_version', 'xmas_v1');
-          localStorage.setItem('nexus_bg_theme', 'christmas');
-        } catch (e) {}
-        return 'christmas';
-      }
-      return localStorage.getItem('nexus_bg_theme') || 'christmas';
+    function loadSavedBgTheme() {
+      const saved = safeReadRaw(uKey('bg_theme'), 'nexus_bg_theme');
+      return saved || 'christmas';
     }
 
+    function loadCheckedInDate() {
+      return safeReadRaw(uKey('checked_in_date'), 'nexus_checked_in_date') || '';
+    }
+
+    function loadSavedNumber(name, legacyKey, fallback, isFloat = false) {
+      const raw = safeReadRaw(uKey(name), legacyKey);
+      if (raw === null || raw === '') return fallback;
+      const num = isFloat ? parseFloat(raw) : parseInt(raw, 10);
+      return Number.isFinite(num) ? num : fallback;
+    }
+
+    const initialCheckedInDate = loadCheckedInDate();
+
     let state = {
-      lang: localStorage.getItem('nexus_lang') === 'en' ? 'en' : 'km',
-      currency: localStorage.getItem('nexus_currency') === 'KHR' ? 'KHR' : 'USD',
-      viewMode: localStorage.getItem('nexus_view_mode') === 'list' ? 'list' : 'grid',
-      accentTheme: localStorage.getItem('nexus_accent') || 'orange',
-      bgTheme: loadDefaultBgTheme(),
-      hapticEnabled: localStorage.getItem('nexus_haptic') !== 'false',
-      sfxEnabled: localStorage.getItem('nexus_sfx') !== 'false',
+      lang: safeReadRaw(uKey('lang'), 'nexus_lang') === 'en' ? 'en' : 'km',
+      currency: safeReadRaw(uKey('currency'), 'nexus_currency') === 'KHR' ? 'KHR' : 'USD',
+      viewMode: safeReadRaw(uKey('view_mode'), 'nexus_view_mode') === 'list' ? 'list' : 'grid',
+      accentTheme: safeReadRaw(uKey('accent'), 'nexus_accent') || 'orange',
+      bgTheme: loadSavedBgTheme(),
+      hapticEnabled: safeReadRaw(uKey('haptic'), 'nexus_haptic') !== 'false',
+      sfxEnabled: safeReadRaw(uKey('sfx'), 'nexus_sfx') !== 'false',
       role: 'user',
       adminUnlocked: false,
-      adminPin: localStorage.getItem('nexus_admin_pin') || '1234',
+      adminPin: safeReadRaw(sKey('admin_pin'), 'nexus_admin_pin') || '1234',
       category: 'all',
       filterInStockOnly: false,
       orderFilter: 'all',
-      favorites: JSON.parse(localStorage.getItem('nexus_favorites') || '[]'),
-      restockAlerts: JSON.parse(localStorage.getItem('nexus_restock_alerts') || '[]'),
-      walletBalance: parseFloat(localStorage.getItem('nexus_wallet_balance') || '0') || 0,
-      deposits: JSON.parse(localStorage.getItem('nexus_deposits') || '[]'),
-      products: loadProductsWithLightDefaults(),
-      cart: JSON.parse(localStorage.getItem('nexus_cart') || '[]'),
-      orders: JSON.parse(localStorage.getItem('nexus_orders') || '[]'),
-      points: parseInt(localStorage.getItem('nexus_points') || '120', 10),
-      freeSpins: parseInt(localStorage.getItem('nexus_free_spins') || '1', 10),
-      streakDays: parseInt(localStorage.getItem('nexus_streak_days') || '3', 10),
-      checkedInToday: localStorage.getItem('nexus_checked_in_date') === new Date().toDateString(),
-      coupons: JSON.parse(localStorage.getItem('nexus_coupons') || '[{"code":"WELCOME10","label":"10% OFF First Order","type":"percent","value":10}]'),
+      favorites: safeReadJSON(uKey('favorites'), 'nexus_favorites', []),
+      restockAlerts: safeReadJSON(uKey('restock_alerts'), 'nexus_restock_alerts', []),
+      walletBalance: loadSavedNumber('wallet_balance', 'nexus_wallet_balance', 0, true),
+      deposits: safeReadJSON(uKey('deposits'), 'nexus_deposits', []),
+      globalProfitUsd: loadGlobalProfitUsd(),
+      products: loadSavedProducts(),
+      cart: safeReadJSON(uKey('cart'), 'nexus_cart', []),
+      orders: safeReadJSON(uKey('orders'), 'nexus_orders', []),
+      points: loadSavedNumber('points', 'nexus_points', 120, false),
+      freeSpins: loadSavedNumber('free_spins', 'nexus_free_spins', 1, false),
+      streakDays: loadSavedNumber('streak_days', 'nexus_streak_days', 3, false),
+      checkedInDate: initialCheckedInDate,
+      checkedInToday: initialCheckedInDate === new Date().toDateString(),
+      coupons: safeReadJSON(uKey('coupons'), 'nexus_coupons', [{ code: 'WELCOME10', label: '10% OFF First Order', type: 'percent', value: 10 }]),
       appliedCoupon: null,
       revealSecrets: false,
       lastOrderTime: 0,
       botConfig: loadBotConfig(),
       khqrConfig: loadKhqrConfig(),
       walletCfg: loadWalletCfg(),
-      auditLogs: JSON.parse(localStorage.getItem('nexus_audit_logs') || '[]')
+      externalSync: {
+        enabled: false,
+        url: '',
+        authType: 'bearer',
+        markupPct: 0,
+        count: 0,
+        lastSync: '',
+        hasApiKey: false
+      },
+      auditLogs: safeReadJSON(sKey('audit_logs'), 'nexus_audit_logs', [])
     };
+
+    // Unified Per-User Persistence (localStorage + Telegram CloudStorage backup)
+    let _tgCloudTimer = null;
+
+    function getTgCloudStorage() {
+      const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : tg;
+      if (liveTg && liveTg.CloudStorage && typeof liveTg.CloudStorage.setItem === 'function' && typeof liveTg.CloudStorage.getItems === 'function') {
+        return liveTg.CloudStorage;
+      }
+      return null;
+    }
+
+    function syncUserStateToTelegramCloud() {
+      const cs = getTgCloudStorage();
+      if (!cs) return;
+      if (_tgCloudTimer) clearTimeout(_tgCloudTimer);
+      _tgCloudTimer = setTimeout(() => {
+        try {
+          const prefsStr = JSON.stringify({
+            lang: state.lang,
+            currency: state.currency,
+            bgTheme: state.bgTheme,
+            accentTheme: state.accentTheme,
+            viewMode: state.viewMode,
+            hapticEnabled: state.hapticEnabled,
+            sfxEnabled: state.sfxEnabled,
+            favorites: (state.favorites || []).slice(0, 60),
+            restockAlerts: (state.restockAlerts || []).slice(0, 60)
+          });
+          const rewardsStr = JSON.stringify({
+            points: state.points,
+            freeSpins: state.freeSpins,
+            streakDays: state.streakDays,
+            checkedInDate: state.checkedInDate || '',
+            walletBalance: state.walletBalance,
+            coupons: (state.coupons || []).slice(0, 20),
+            deposits: (state.deposits || []).slice(0, 10)
+          });
+          const cartStr = JSON.stringify((state.cart || []).slice(0, 20));
+          const ordersStr = JSON.stringify((state.orders || []).slice(0, 12));
+
+          if (prefsStr.length <= 4000) cs.setItem('ts_prefs', prefsStr, () => {});
+          if (rewardsStr.length <= 4000) cs.setItem('ts_rewards', rewardsStr, () => {});
+          if (cartStr.length <= 4000) cs.setItem('ts_cart', cartStr, () => {});
+          if (ordersStr.length <= 4000) cs.setItem('ts_orders', ordersStr, () => {});
+        } catch (e) {}
+      }, 250);
+    }
+
+    function saveUserState(syncCloud = true) {
+      safeWriteLS(uKey('initialized'), '1');
+      safeWriteLS(uKey('cart'), JSON.stringify(state.cart || []));
+      safeWriteLS(uKey('orders'), JSON.stringify(state.orders || []));
+      safeWriteLS(uKey('favorites'), JSON.stringify(state.favorites || []));
+      safeWriteLS(uKey('restock_alerts'), JSON.stringify(state.restockAlerts || []));
+      safeWriteLS(uKey('lang'), state.lang);
+      safeWriteLS(uKey('currency'), state.currency);
+      safeWriteLS(uKey('bg_theme'), state.bgTheme);
+      safeWriteLS(uKey('accent'), state.accentTheme);
+      safeWriteLS(uKey('view_mode'), state.viewMode);
+      safeWriteLS(uKey('haptic'), String(state.hapticEnabled));
+      safeWriteLS(uKey('sfx'), String(state.sfxEnabled));
+      safeWriteLS(uKey('points'), String(state.points));
+      safeWriteLS(uKey('free_spins'), String(state.freeSpins));
+      safeWriteLS(uKey('streak_days'), String(state.streakDays));
+      safeWriteLS(uKey('checked_in_date'), state.checkedInDate || '');
+      safeWriteLS(uKey('coupons'), JSON.stringify(state.coupons || []));
+      safeWriteLS(uKey('wallet_balance'), String(state.walletBalance));
+      safeWriteLS(uKey('deposits'), JSON.stringify(state.deposits || []));
+
+      if (syncCloud) {
+        syncUserStateToTelegramCloud();
+      }
+    }
+
+    function hydrateFromTelegramCloudStorage() {
+      const cs = getTgCloudStorage();
+      if (!cs) return;
+      const hasLocalUser = safeReadRaw(uKey('initialized'), null) === '1';
+      try {
+        cs.getItems(['ts_prefs', 'ts_rewards', 'ts_cart', 'ts_orders'], (err, values) => {
+          if (err || !values || typeof values !== 'object') return;
+          let changed = false;
+
+          if (!hasLocalUser && values.ts_prefs) {
+            try {
+              const p = JSON.parse(values.ts_prefs);
+              if (p.lang === 'km' || p.lang === 'en') state.lang = p.lang;
+              if (p.currency === 'USD' || p.currency === 'KHR') state.currency = p.currency;
+              if (p.bgTheme) state.bgTheme = p.bgTheme;
+              if (p.accentTheme) state.accentTheme = p.accentTheme;
+              if (p.viewMode === 'grid' || p.viewMode === 'list') state.viewMode = p.viewMode;
+              if (typeof p.hapticEnabled === 'boolean') state.hapticEnabled = p.hapticEnabled;
+              if (typeof p.sfxEnabled === 'boolean') state.sfxEnabled = p.sfxEnabled;
+              if (Array.isArray(p.favorites)) state.favorites = p.favorites;
+              if (Array.isArray(p.restockAlerts)) state.restockAlerts = p.restockAlerts;
+              changed = true;
+            } catch (e) {}
+          }
+
+          if (!hasLocalUser && values.ts_rewards) {
+            try {
+              const r = JSON.parse(values.ts_rewards);
+              if (Number.isFinite(Number(r.points))) state.points = Number(r.points);
+              if (Number.isFinite(Number(r.freeSpins))) state.freeSpins = Number(r.freeSpins);
+              if (Number.isFinite(Number(r.streakDays))) state.streakDays = Number(r.streakDays);
+              if (typeof r.checkedInDate === 'string') {
+                state.checkedInDate = r.checkedInDate;
+                state.checkedInToday = r.checkedInDate === new Date().toDateString();
+              }
+              if (Number.isFinite(Number(r.walletBalance))) state.walletBalance = Number(r.walletBalance);
+              if (Array.isArray(r.coupons) && r.coupons.length > 0) state.coupons = r.coupons;
+              if (Array.isArray(r.deposits)) state.deposits = r.deposits;
+              changed = true;
+            } catch (e) {}
+          }
+
+          if ((!hasLocalUser || state.cart.length === 0) && values.ts_cart) {
+            try {
+              const c = JSON.parse(values.ts_cart);
+              if (Array.isArray(c) && c.length > 0) {
+                state.cart = c;
+                changed = true;
+              }
+            } catch (e) {}
+          }
+
+          if ((!hasLocalUser || state.orders.length === 0) && values.ts_orders) {
+            try {
+              const o = JSON.parse(values.ts_orders);
+              if (Array.isArray(o) && o.length > 0) {
+                state.orders = o;
+                changed = true;
+              }
+            } catch (e) {}
+          }
+
+          if (changed) {
+            saveUserState(false);
+            if (document.getElementById('lang-flag')) document.getElementById('lang-flag').textContent = state.lang === 'km' ? '🇰🇭' : '🇺🇸';
+            if (document.getElementById('lang-label')) document.getElementById('lang-label').textContent = state.lang === 'km' ? 'ខ្មែរ' : 'EN';
+            if (document.getElementById('fav-count-pill')) document.getElementById('fav-count-pill').textContent = state.favorites.length;
+            updatePreferencesUI();
+            updateAllBalances();
+            applyTranslations();
+            renderProducts();
+            updateCartBadges();
+            renderCartItems();
+            updateRewardsUI();
+            renderOrderHistory();
+            renderAccountView();
+          }
+        });
+      } catch (e) {}
+    }
+
+    async function saveStoreConfigToBackend(patch) {
+      try {
+        await fetch('/api/config/store-data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch)
+        });
+      } catch (e) {}
+    }
+
+    function saveAdminProductsPersist() {
+      safeWriteLS(sKey('products'), JSON.stringify(state.products || []));
+      saveStoreConfigToBackend({ products: state.products || [] });
+    }
+
+    async function loadStoreDataFromBackend() {
+      try {
+        const resp = await fetch('/api/config/store-data', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data || !data.ok) return;
+
+        if (data.admin_pin && String(data.admin_pin).trim().length >= 4) {
+          state.adminPin = String(data.admin_pin).trim();
+          safeWriteLS(sKey('admin_pin'), state.adminPin);
+        }
+
+        if (data.wallet_cfg && typeof data.wallet_cfg === 'object') {
+          state.walletCfg = { ...state.walletCfg, ...data.wallet_cfg };
+          safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
+          if (document.getElementById('cfg-binance-id')) document.getElementById('cfg-binance-id').value = state.walletCfg.binanceId || '';
+          if (document.getElementById('cfg-usdt-address')) document.getElementById('cfg-usdt-address').value = state.walletCfg.usdtAddress || '';
+          if (document.getElementById('cfg-support-handle')) document.getElementById('cfg-support-handle').value = state.walletCfg.supportHandle || '@RomThanun';
+          if (document.getElementById('cfg-channel-handle')) document.getElementById('cfg-channel-handle').value = state.walletCfg.channelHandle || '@RomThanun';
+          syncSupportLinks();
+        }
+
+        if (data.khqr_cfg && typeof data.khqr_cfg === 'object') {
+          if (!qrToggleInFlight) {
+            state.khqrConfig = { ...state.khqrConfig, ...data.khqr_cfg };
+            safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
+            if (document.getElementById('cfg-base-khqr')) document.getElementById('cfg-base-khqr').value = state.khqrConfig.baseKhqr || BASE_ABA_STATIC_KHQR;
+            if (document.getElementById('cfg-merchant-name')) document.getElementById('cfg-merchant-name').value = state.khqrConfig.merchantName || 'Tubstore';
+            updateAdminQrToggleUI();
+      updateGlobalProfitUI();
+          }
+        }
+
+        if (typeof data.global_profit_usd === 'number' && Number.isFinite(data.global_profit_usd) && data.global_profit_usd >= 0) {
+          state.globalProfitUsd = Number(data.global_profit_usd.toFixed(2));
+          safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
+        }
+
+        if (data.has_custom_products && Array.isArray(data.products) && !(state.externalSync && state.externalSync.enabled)) {
+          state.products = applyProfitMarkupToProducts(data.products, state.globalProfitUsd);
+          safeWriteLS(sKey('products'), JSON.stringify(state.products));
+          renderQuickBrandStrip();
+          renderProducts();
+          renderAdminProducts();
+          renderAdminDashboard();
+        } else if (typeof data.global_profit_usd === 'number') {
+          applyProfitMarkupToProducts(state.products, state.globalProfitUsd);
+          safeWriteLS(sKey('products'), JSON.stringify(state.products));
+          renderProducts();
+          renderAdminProducts();
+        }
+        updateGlobalProfitUI();
+      } catch (e) {}
+    }
 
     function addAuditLog(action, detail) {
       const entry = {
@@ -505,7 +815,7 @@
       };
       state.auditLogs.unshift(entry);
       if (state.auditLogs.length > 40) state.auditLogs.pop();
-      localStorage.setItem('nexus_audit_logs', JSON.stringify(state.auditLogs));
+      safeWriteLS(sKey('audit_logs'), JSON.stringify(state.auditLogs));
       renderAuditLogs();
     }
 
@@ -597,8 +907,8 @@
     }
 
     function setAccentTheme(color) {
-      localStorage.setItem('nexus_accent', color);
       applyAccentTheme(color);
+      saveUserState();
       playSfx('tap');
       triggerHaptic('selection');
       showToast(state.lang === 'km' ? 'បានប្តូរពណ៌ Theme!' : 'Accent color updated!', '🎨');
@@ -606,7 +916,7 @@
 
     function setCurrency(curr) {
       state.currency = curr === 'KHR' ? 'KHR' : 'USD';
-      localStorage.setItem('nexus_currency', state.currency);
+      saveUserState();
       updatePreferencesUI();
       updateAllBalances();
       renderProducts();
@@ -620,7 +930,7 @@
 
     function setViewMode(mode) {
       state.viewMode = mode === 'list' ? 'list' : 'grid';
-      localStorage.setItem('nexus_view_mode', state.viewMode);
+      saveUserState();
       updatePreferencesUI();
       renderProducts();
       playSfx('tap');
@@ -633,14 +943,14 @@
 
     function toggleHaptic() {
       state.hapticEnabled = !state.hapticEnabled;
-      localStorage.setItem('nexus_haptic', String(state.hapticEnabled));
+      saveUserState();
       updatePreferencesUI();
       triggerHaptic('light');
     }
 
     function toggleSfx() {
       state.sfxEnabled = !state.sfxEnabled;
-      localStorage.setItem('nexus_sfx', String(state.sfxEnabled));
+      saveUserState();
       updatePreferencesUI();
       if (state.sfxEnabled) playSfx('tap');
     }
@@ -720,8 +1030,8 @@
     }
 
     function setBgTheme(theme) {
-      localStorage.setItem('nexus_bg_theme', theme);
       applyBgTheme(theme);
+      saveUserState();
       playSfx('tap');
       triggerHaptic('selection');
       showToast(`${BG_LABELS[state.bgTheme] || theme}`, BG_ICONS[state.bgTheme] || '🎄');
@@ -1406,7 +1716,7 @@
               const detectedId = String(msg.chat.id);
               state.botConfig.token = token;
               state.botConfig.chatId = detectedId;
-              localStorage.setItem('nexus_bot_cfg', JSON.stringify(state.botConfig));
+              safeWriteLS(sKey('bot_cfg'), JSON.stringify(state.botConfig));
               const chatInp = document.getElementById('cfg-chat-id');
               if (chatInp) chatInp.value = detectedId;
               updateBotAlertBadge();
@@ -1422,7 +1732,7 @@
         const fallbackId = String(tgUser.id);
         state.botConfig.token = token;
         state.botConfig.chatId = fallbackId;
-        localStorage.setItem('nexus_bot_cfg', JSON.stringify(state.botConfig));
+        safeWriteLS(sKey('bot_cfg'), JSON.stringify(state.botConfig));
         const chatInp = document.getElementById('cfg-chat-id');
         if (chatInp) chatInp.value = fallbackId;
         updateBotAlertBadge();
@@ -1555,9 +1865,20 @@
       }
       syncBackendTelegramConfig();
       syncPublicPaymentConfig();
+      loadStoreDataFromBackend().finally(() => {
+        loadExternalProductsOnStartup();
+      });
+      hydrateFromTelegramCloudStorage();
+
+      // Safety-net persistence when user closes or switches away from Mini App
+      window.addEventListener('beforeunload', () => saveUserState(false));
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) saveUserState(true);
+      });
       if (document.getElementById('cfg-base-khqr')) document.getElementById('cfg-base-khqr').value = state.khqrConfig.baseKhqr || BASE_ABA_STATIC_KHQR;
       if (document.getElementById('cfg-merchant-name')) document.getElementById('cfg-merchant-name').value = state.khqrConfig.merchantName || 'Tubstore';
       updateAdminQrToggleUI();
+      updateGlobalProfitUI();
       if (document.getElementById('cfg-binance-id')) document.getElementById('cfg-binance-id').value = state.walletCfg.binanceId || '';
       if (document.getElementById('cfg-usdt-address')) document.getElementById('cfg-usdt-address').value = state.walletCfg.usdtAddress || '';
       if (document.getElementById('cfg-support-handle')) document.getElementById('cfg-support-handle').value = state.walletCfg.supportHandle || '@RomThanun';
@@ -1643,7 +1964,7 @@
 
     function toggleLanguage() {
       state.lang = state.lang === 'km' ? 'en' : 'km';
-      localStorage.setItem('nexus_lang', state.lang);
+      saveUserState();
       document.getElementById('lang-flag').textContent = state.lang === 'km' ? '🇰🇭' : '🇺🇸';
       document.getElementById('lang-label').textContent = state.lang === 'km' ? 'ខ្មែរ' : 'EN';
       applyTranslations();
@@ -1816,7 +2137,16 @@
       if (!strip) return;
       const currentQuery = (document.getElementById('search-input')?.value || '').trim().toLowerCase();
 
-      strip.innerHTML = QUICK_BRANDS.map((b) => {
+      const brandItems = (state.externalSync && state.externalSync.enabled && Array.isArray(state.products) && state.products.length > 0)
+        ? state.products.slice(0, 14).map((p) => ({
+            label: (p.shortLabel || (p.name || 'ITEM').split(' ')[0]).slice(0, 12).toUpperCase(),
+            query: p.name || '',
+            badge: p.inStock === false ? 'OUT' : '',
+            iconHtml: p.iconSvg || ''
+          }))
+        : QUICK_BRANDS;
+
+      strip.innerHTML = brandItems.map((b) => {
         const isActive = currentQuery && currentQuery === b.query.toLowerCase();
         const badgeTag = b.badge
           ? `<span class="absolute -top-1.5 -right-1.5 px-1.5 py-0.2 rounded-full accent-gradient text-white text-[8px] font-bold shadow z-10">${escapeHtml(b.badge)}</span>`
@@ -1981,7 +2311,7 @@
         state.favorites.splice(idx, 1);
         showToast(state.lang === 'km' ? 'បានដកចេញពីបញ្ជីចូលចិត្ត' : 'Removed from Favorites', '🤍');
       }
-      localStorage.setItem('nexus_favorites', JSON.stringify(state.favorites));
+      saveUserState();
       document.getElementById('fav-count-pill').textContent = state.favorites.length;
       playSfx('tap');
       triggerHaptic('selection');
@@ -2006,7 +2336,7 @@
         state.restockAlerts.splice(idx, 1);
         showToast(state.lang === 'km' ? 'បានបិទការជូនដំណឹងស្តុក' : 'Restock alert removed', '🔕');
       }
-      localStorage.setItem('nexus_restock_alerts', JSON.stringify(state.restockAlerts));
+      saveUserState();
       playSfx('tap');
       renderProducts();
     }
@@ -2634,10 +2964,10 @@
 
       if (state.freeSpins > 0) {
         state.freeSpins -= 1;
-        localStorage.setItem('nexus_free_spins', state.freeSpins);
+        saveUserState();
       } else if (state.points >= 50) {
         state.points -= 50;
-        localStorage.setItem('nexus_points', state.points);
+        saveUserState();
       } else {
         showToast('ពិន្ទុមិនគ្រប់គ្រាន់ទេ (ត្រូវការ 50 PTS)', '⚠️');
         return;
@@ -2676,7 +3006,6 @@
     function handleWheelWin(prize) {
       if (prize.type === 'points') {
         state.points += prize.value;
-        localStorage.setItem('nexus_points', state.points);
       } else if (prize.type === 'coupon') {
         const exists = state.coupons.find(c => c.code === prize.code);
         if (!exists) {
@@ -2686,9 +3015,9 @@
             type: prize.discountType,
             value: prize.value
           });
-          localStorage.setItem('nexus_coupons', JSON.stringify(state.coupons));
         }
       }
+      saveUserState();
 
       updateRewardsUI();
       triggerConfetti();
@@ -2714,8 +3043,7 @@
       }
       state.points -= 50;
       state.freeSpins += 1;
-      localStorage.setItem('nexus_points', state.points);
-      localStorage.setItem('nexus_free_spins', state.freeSpins);
+      saveUserState();
       updateRewardsUI();
       showToast('បានប្តូរ 50 PTS យក +1 Spin ជោគជ័យ!', '🎟️');
     }
@@ -2725,14 +3053,13 @@
         showToast('អ្នកបានទទួលពិន្ទុប្រចាំថ្ងៃរួចហើយ!', '✅');
         return;
       }
+      state.checkedInDate = new Date().toDateString();
       state.checkedInToday = true;
       state.streakDays = state.streakDays >= 7 ? 1 : state.streakDays + 1;
       const bonus = state.streakDays === 7 ? 100 : 30;
       state.points += bonus;
 
-      localStorage.setItem('nexus_checked_in_date', new Date().toDateString());
-      localStorage.setItem('nexus_streak_days', state.streakDays);
-      localStorage.setItem('nexus_points', state.points);
+      saveUserState();
 
       updateRewardsUI();
       triggerConfetti();
@@ -2873,7 +3200,7 @@
     }
 
     function saveCart() {
-      localStorage.setItem('nexus_cart', JSON.stringify(state.cart));
+      saveUserState();
       updateCartBadges();
     }
 
@@ -3049,7 +3376,7 @@
       }
 
       state.walletBalance = Math.max(0, Number((state.walletBalance - total).toFixed(2)));
-      localStorage.setItem('nexus_wallet_balance', String(state.walletBalance));
+      saveUserState();
       updateAllBalances();
 
       const itemsSummary = `1. ${formatOrderItemLine(activeProduct.name, plan.labelEn, qty, total)}`;
@@ -3083,7 +3410,7 @@
       }
 
       state.walletBalance = Math.max(0, Number((state.walletBalance - total).toFixed(2)));
-      localStorage.setItem('nexus_wallet_balance', String(state.walletBalance));
+      saveUserState();
       updateAllBalances();
 
       const orderNote = document.getElementById('customer-note').value.trim();
@@ -3399,11 +3726,10 @@
 
       if (isPrepaidWallet) {
         state.points += 20;
-        localStorage.setItem('nexus_points', state.points);
       }
 
       state.orders.unshift(orderRecord);
-      localStorage.setItem('nexus_orders', JSON.stringify(state.orders));
+      saveUserState();
       addAuditLog('ORDER_CREATED', `${orderRecord.orderType} ${finalOrderId} ($${total.toFixed(2)}) [${securityHash}]`);
 
       if (clearCart) {
@@ -3542,7 +3868,7 @@
             if (ord) {
               ord.txRef = data.matched_trx_id || ord.txRef;
               ord.safetyLevel = 'ADMIN_VERIFIED';
-              localStorage.setItem('nexus_orders', JSON.stringify(state.orders));
+              saveUserState();
               renderOrderHistory();
             }
             safeCreateIcons();
@@ -3711,7 +4037,10 @@
           btn.className = 'adm-tab-btn px-4 py-2 rounded-full text-xs font-semibold bg-white text-stone-600 border border-stone-200 transition whitespace-nowrap';
         }
       });
-      if (tab === 'products') renderAdminProducts();
+      if (tab === 'products') {
+        renderAdminProducts();
+        updateExternalApiStatusUI();
+      }
       if (tab === 'security') renderAuditLogs();
     }
 
@@ -3793,7 +4122,7 @@
       }
       if (!confirm('តើអ្នកពិតជាចង់សម្អាតបញ្ជីការបញ្ជាទិញទាំងអស់ (Clear All Orders) មែនទេ?')) return;
       state.orders = [];
-      localStorage.setItem('nexus_orders', '[]');
+      saveUserState();
       try {
         await fetch('/api/orders/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       } catch (e) {}
@@ -3807,7 +4136,7 @@
     async function adminDeleteOrder(orderId) {
       if (!confirm(`លុបការបញ្ជាទិញ ${orderId}?`)) return;
       state.orders = state.orders.filter(o => o.orderId !== orderId);
-      localStorage.setItem('nexus_orders', JSON.stringify(state.orders));
+      saveUserState();
       try {
         await fetch('/api/orders/delete', {
           method: 'POST',
@@ -3827,8 +4156,7 @@
       if (!dep || dep.status !== 'PENDING') return;
       dep.status = 'APPROVED';
       state.walletBalance = Number((state.walletBalance + Number(dep.amount || 0)).toFixed(2));
-      localStorage.setItem('nexus_wallet_balance', String(state.walletBalance));
-      localStorage.setItem('nexus_deposits', JSON.stringify(state.deposits));
+      saveUserState();
       addAuditLog('DEPOSIT_APPROVED', `Admin approved ${depId} (+$${Number(dep.amount).toFixed(2)})`);
       updateAllBalances();
       renderDepositsList();
@@ -3840,7 +4168,7 @@
       const dep = state.deposits.find(d => d.id === depId);
       if (!dep || dep.status !== 'PENDING') return;
       dep.status = 'REJECTED';
-      localStorage.setItem('nexus_deposits', JSON.stringify(state.deposits));
+      saveUserState();
       addAuditLog('DEPOSIT_REJECTED', `Admin rejected ${depId} (Ref: ${dep.ref})`);
       renderDepositsList();
       renderAdminDashboard();
@@ -3851,7 +4179,7 @@
       const ord = state.orders.find(o => o.orderId === orderId);
       if (!ord) return;
       ord.status = 'REJECTED';
-      localStorage.setItem('nexus_orders', JSON.stringify(state.orders));
+      saveUserState();
       addAuditLog('ORDER_REJECTED', `Admin rejected ${orderId} (Unpaid / Invalid Ref)`);
       renderAdminDashboard();
       renderOrderHistory();
@@ -3873,9 +4201,8 @@
       if (!ord.pointsAwarded) {
         ord.pointsAwarded = true;
         state.points += 20;
-        localStorage.setItem('nexus_points', state.points);
       }
-      localStorage.setItem('nexus_orders', JSON.stringify(state.orders));
+      saveUserState();
       addAuditLog('ORDER_FULFILLED', `Admin delivered credentials for ${orderId}`);
       updateRewardsUI();
       renderAdminDashboard();
@@ -3900,11 +4227,20 @@
 
     function renderAdminProducts() {
       const container = document.getElementById('admin-products-list');
-      container.innerHTML = state.products.map((p, idx) => `
+      if (!container) return;
+      const profitUsd = Number(state.globalProfitUsd || 0);
+      container.innerHTML = state.products.map((p, idx) => {
+        const firstPlan = (p.plans && p.plans[0]) ? p.plans[0] : { price: 0, basePrice: 0 };
+        const sellPrice = Number(firstPlan.price || 0);
+        const basePrice = firstPlan.basePrice !== undefined ? Number(firstPlan.basePrice) : sellPrice;
+        const priceMeta = profitUsd > 0
+          ? `Starting: <strong class="text-emerald-700">$${sellPrice.toFixed(2)}</strong> <span class="text-stone-400">(Base $${basePrice.toFixed(2)} + $${profitUsd.toFixed(2)})</span>`
+          : `Starting: $${sellPrice.toFixed(2)}`;
+        return `
         <div class="clean-panel rounded-2xl p-4 flex items-center justify-between gap-3">
           <div class="min-w-0">
             <div class="font-bold text-sm text-stone-900 truncate">${escapeHtml(p.name)}</div>
-            <div class="text-xs text-stone-500">Starting: $${p.plans[0].price.toFixed(2)} • Plans: ${p.plans.length} • Cat: ${escapeHtml(p.category)}</div>
+            <div class="text-xs text-stone-500">${priceMeta} • Plans: ${p.plans.length} • Cat: ${escapeHtml(p.category)}</div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             <button type="button" onclick="openEditProductModal(${idx})" class="px-3 py-1.5 rounded-full text-[11px] font-bold bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 transition">
@@ -3915,7 +4251,9 @@
             </button>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
+      updateGlobalProfitPreview();
     }
 
     function openEditProductModal(idx) {
@@ -3988,15 +4326,39 @@
         showToast('សូមបញ្ចូលឈ្មោះផលិតផល!', '⚠️');
         return;
       }
-      const validPlans = editDraftPlans.filter(pl => Number(pl.price) > 0).map(pl => ({
-        id: pl.id || ('plan-' + Math.random().toString(36).slice(2, 6)),
-        shortKm: pl.shortKm || pl.labelKm || '1 ខែ',
-        shortEn: pl.shortEn || pl.labelEn || '1 Month',
-        labelKm: pl.labelKm || pl.shortKm || '1 ខែ',
-        labelEn: pl.labelEn || pl.shortEn || '1 Month',
-        price: Number(pl.price),
-        ...(pl.origPrice && Number(pl.origPrice) > Number(pl.price) ? { origPrice: Number(pl.origPrice) } : {})
-      }));
+      const activeProfit = Number(state.globalProfitUsd || 0);
+      const validPlans = editDraftPlans.filter(pl => Number(pl.price) > 0).map(pl => {
+        const nextPrice = Number(Number(pl.price).toFixed(2));
+        const hasBase = pl.basePrice !== undefined && pl.basePrice !== null && Number.isFinite(Number(pl.basePrice));
+        const expectedWithMarkup = hasBase ? Number((Number(pl.basePrice) + activeProfit).toFixed(2)) : null;
+        const resolvedBasePrice = (hasBase && Math.abs(expectedWithMarkup - nextPrice) < 0.001)
+          ? Number(Number(pl.basePrice).toFixed(2))
+          : Math.max(0.01, Number((nextPrice - activeProfit).toFixed(2)));
+
+        const planObj = {
+          ...pl,
+          id: pl.id || ('plan-' + Math.random().toString(36).slice(2, 6)),
+          shortKm: pl.shortKm || pl.labelKm || '1 ខែ',
+          shortEn: pl.shortEn || pl.labelEn || '1 Month',
+          labelKm: pl.labelKm || pl.shortKm || '1 ខែ',
+          labelEn: pl.labelEn || pl.shortEn || '1 Month',
+          basePrice: resolvedBasePrice,
+          price: nextPrice
+        };
+        if (pl.origPrice && Number(pl.origPrice) > nextPrice) {
+          const nextOrig = Number(Number(pl.origPrice).toFixed(2));
+          const hasBaseOrig = pl.baseOrigPrice !== undefined && pl.baseOrigPrice !== null && Number.isFinite(Number(pl.baseOrigPrice));
+          const expOrig = hasBaseOrig ? Number((Number(pl.baseOrigPrice) + activeProfit).toFixed(2)) : null;
+          planObj.baseOrigPrice = (hasBaseOrig && Math.abs(expOrig - nextOrig) < 0.001)
+            ? Number(Number(pl.baseOrigPrice).toFixed(2))
+            : Math.max(resolvedBasePrice + 0.01, Number((nextOrig - activeProfit).toFixed(2)));
+          planObj.origPrice = nextOrig;
+        } else {
+          delete planObj.origPrice;
+          delete planObj.baseOrigPrice;
+        }
+        return planObj;
+      });
       if (validPlans.length === 0) {
         showToast('ត្រូវមានយ៉ាងតិច 1 កញ្ចប់ដែលមានតម្លៃ > $0!', '⚠️');
         return;
@@ -4014,7 +4376,7 @@
       p.descEn = document.getElementById('edit-prod-desc-en').value.trim() || p.descEn;
       p.plans = validPlans;
 
-      localStorage.setItem('nexus_products', JSON.stringify(state.products));
+      saveAdminProductsPersist();
       addAuditLog('PRODUCT_UPDATED', `Edited "${p.name}" ($${validPlans[0].price.toFixed(2)})`);
       closeEditProductModal();
       renderQuickBrandStrip();
@@ -4029,7 +4391,7 @@
       if (editingProductIdx < 0 || !state.products[editingProductIdx]) return;
       const target = state.products[editingProductIdx];
       state.products.splice(editingProductIdx, 1);
-      localStorage.setItem('nexus_products', JSON.stringify(state.products));
+      saveAdminProductsPersist();
       addAuditLog('PRODUCT_DELETED', `Deleted product "${target.name}"`);
       closeEditProductModal();
       renderQuickBrandStrip();
@@ -4041,7 +4403,7 @@
 
     function adminToggleStock(idx) {
       state.products[idx].inStock = state.products[idx].inStock === false ? true : false;
-      localStorage.setItem('nexus_products', JSON.stringify(state.products));
+      saveAdminProductsPersist();
       addAuditLog('STOCK_UPDATED', `Toggled stock for ${state.products[idx].name}`);
       renderAdminProducts();
       renderProducts();
@@ -4073,12 +4435,18 @@
         descEn: '100% Genuine Premium Subscription with instant delivery.',
         iconSvg: `<svg class="w-9 h-9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`,
         plans: [
-          { id: '1m', labelKm: '1 ខែ (Standard)', labelEn: '1 Month (Standard)', price }
+          {
+            id: '1m',
+            labelKm: '1 ខែ (Standard)',
+            labelEn: '1 Month (Standard)',
+            basePrice: Number(price.toFixed(2)),
+            price: Number((price + Number(state.globalProfitUsd || 0)).toFixed(2))
+          }
         ]
       };
 
       state.products.unshift(newProd);
-      localStorage.setItem('nexus_products', JSON.stringify(state.products));
+      saveAdminProductsPersist();
       addAuditLog('PRODUCT_ADDED', `Added product "${name}" at $${price}`);
       document.getElementById('new-prod-name').value = '';
       document.getElementById('new-prod-price').value = '';
@@ -4089,6 +4457,377 @@
       showToast('បានបន្ថែមផលិតផលថ្មីទៅហាងជោគជ័យ!', '✨');
     }
 
+    // =========================================================================
+    // 12B. EXTERNAL PRODUCT API SYNC (SERVER-SIDE PROXY)
+    // =========================================================================
+    function toggleExtApiKeyVisibility() {
+      const inp = document.getElementById('cfg-ext-api-key');
+      if (!inp) return;
+      inp.type = inp.type === 'password' ? 'text' : 'password';
+    }
+
+    function updateExternalApiStatusUI() {
+      const cfg = state.externalSync || {};
+      const badge = document.getElementById('ext-api-status-badge');
+      const dot = document.getElementById('ext-api-status-dot');
+      const label = document.getElementById('ext-api-status-label');
+      const countEl = document.getElementById('ext-api-synced-count');
+      const lastSyncEl = document.getElementById('ext-api-last-sync');
+      const urlInp = document.getElementById('cfg-ext-api-url');
+      const keyInp = document.getElementById('cfg-ext-api-key');
+      const authSel = document.getElementById('cfg-ext-api-auth');
+      const markupInp = document.getElementById('cfg-ext-markup');
+
+      if (badge && dot && label) {
+        if (cfg.enabled && cfg.count > 0) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0';
+          dot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
+          label.textContent = 'Connected';
+        } else {
+          badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-stone-100 text-stone-600 border border-stone-200 shrink-0';
+          dot.className = 'w-2 h-2 rounded-full bg-stone-400';
+          label.textContent = 'Not Connected';
+        }
+      }
+      if (countEl) countEl.textContent = String(cfg.enabled ? (cfg.count || 0) : 0);
+      if (lastSyncEl) lastSyncEl.textContent = cfg.lastSync || 'Never';
+
+      if (urlInp && !urlInp.value && cfg.url) urlInp.value = cfg.url;
+      if (authSel && cfg.authType) authSel.value = cfg.authType;
+      if (markupInp && document.activeElement !== markupInp && cfg.markupPct !== undefined) {
+        markupInp.value = String(cfg.markupPct);
+      }
+      if (keyInp) {
+        keyInp.placeholder = cfg.hasApiKey
+          ? '•••••••• (Saved on server — leave blank to keep)'
+          : 'sk_live_... (optional if public API)';
+      }
+    }
+
+    async function loadExternalProductsOnStartup() {
+      try {
+        const resp = await fetch('/api/products/external', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (!data || !data.ok) return;
+
+        if (typeof data.global_profit_usd === 'number' && Number.isFinite(data.global_profit_usd) && data.global_profit_usd >= 0) {
+          state.globalProfitUsd = Number(data.global_profit_usd.toFixed(2));
+          safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
+        }
+
+        state.externalSync = {
+          enabled: Boolean(data.enabled),
+          url: String(data.url || ''),
+          authType: String(data.auth_type || 'bearer'),
+          markupPct: Number(data.markup_pct || 0),
+          count: Array.isArray(data.products) ? data.products.length : 0,
+          lastSync: String(data.last_sync || ''),
+          hasApiKey: Boolean(data.has_api_key)
+        };
+        updateExternalApiStatusUI();
+        updateGlobalProfitUI();
+
+        if (data.enabled && Array.isArray(data.products) && data.products.length > 0) {
+          state.products = applyProfitMarkupToProducts(data.products, state.globalProfitUsd);
+          renderQuickBrandStrip();
+          renderProducts();
+          renderAdminProducts();
+          renderAdminDashboard();
+        }
+      } catch (e) {
+        // Static hosting (e.g. Vercel without Python backend) falls back quietly to local catalog
+      }
+    }
+
+    async function syncExternalProducts() {
+      const urlEl = document.getElementById('cfg-ext-api-url');
+      const keyEl = document.getElementById('cfg-ext-api-key');
+      const authEl = document.getElementById('cfg-ext-api-auth');
+      const markupEl = document.getElementById('cfg-ext-markup');
+      const btn = document.getElementById('btn-ext-sync-now');
+
+      const apiUrl = (urlEl ? urlEl.value : '').trim();
+      const apiKey = (keyEl ? keyEl.value : '').trim();
+      const authType = (authEl ? authEl.value : 'bearer').trim();
+      const markupPct = Math.max(0, parseFloat((markupEl ? markupEl.value : '0') || '0') || 0);
+
+      if (!apiUrl || !/^https?:\/\//i.test(apiUrl)) {
+        showToast('សូមបញ្ចូល External API URL ឱ្យត្រឹមត្រូវ (https://...)!', '⚠️');
+        if (urlEl) urlEl.focus();
+        return;
+      }
+
+      const prevHtml = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span>⏳</span><span>កំពុងទាញទិន្នន័យ...</span>';
+      }
+
+      try {
+        const resp = await fetch('/api/config/external-api', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: apiUrl,
+            api_key: apiKey,
+            auth_type: authType,
+            markup_pct: markupPct,
+            global_profit_usd: Number(state.globalProfitUsd || 0)
+          })
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data || !data.ok) {
+          const errMsg = (data && data.error) ? data.error : `HTTP ${resp.status} (Requires Python server.py backend)`;
+          showToast(`Sync បរាជ័យ: ${errMsg}`, '❌');
+          addAuditLog('EXT_API_SYNC_FAIL', errMsg);
+          return;
+        }
+
+        state.products = ensurePlanBasePrices(Array.isArray(data.products) ? data.products : []);
+        if (typeof data.global_profit_usd === 'number' && Number.isFinite(data.global_profit_usd) && data.global_profit_usd >= 0) {
+          state.globalProfitUsd = Number(data.global_profit_usd.toFixed(2));
+          safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
+        }
+        state.externalSync = {
+          enabled: true,
+          url: data.url || apiUrl,
+          authType: data.auth_type || authType,
+          markupPct: Number(data.markup_pct || markupPct),
+          count: data.count || state.products.length,
+          lastSync: data.last_sync || '',
+          hasApiKey: Boolean(data.has_api_key)
+        };
+        if (keyEl) keyEl.value = '';
+
+        updateExternalApiStatusUI();
+        updateGlobalProfitUI();
+        renderQuickBrandStrip();
+        renderProducts();
+        renderAdminProducts();
+        renderAdminDashboard();
+        addAuditLog('EXT_API_SYNC', `Synced ${state.externalSync.count} products (+${markupPct}% markup)`);
+        playSfx('success');
+        showToast(`✅ ទាញផលិតផលបានជោគជ័យចំនួន ${state.externalSync.count} មុខ!`, '🔌');
+      } catch (err) {
+        showToast('មិនអាចភ្ជាប់ទៅ Backend Server (/api/config/external-api) បានទេ!', '❌');
+        addAuditLog('EXT_API_SYNC_ERR', String(err && err.message ? err.message : err));
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = prevHtml;
+        }
+      }
+    }
+
+    async function resetToLocalProducts() {
+      try {
+        await fetch('/api/config/external-api', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reset: true })
+        });
+      } catch (e) {}
+
+      state.products = applyProfitMarkupToProducts(cloneDefaultProducts(), state.globalProfitUsd);
+      saveAdminProductsPersist();
+      state.externalSync.enabled = false;
+      state.externalSync.count = 0;
+      state.externalSync.lastSync = '';
+
+      updateExternalApiStatusUI();
+      updateGlobalProfitUI();
+      renderQuickBrandStrip();
+      renderProducts();
+      renderAdminProducts();
+      renderAdminDashboard();
+      addAuditLog('EXT_API_RESET', `Restored local catalog (${state.products.length} products)`);
+      playSfx('tap');
+      showToast(`🔄 បានត្រឡប់មកបញ្ជីទំនិញ Local (${state.products.length} មុខ) វិញ!`, '✅');
+    }
+
+    // =========================================================================
+    // 12C. GLOBAL FIXED PROFIT MARKUP (+ $ USD)
+    // =========================================================================
+    function updateGlobalProfitPreview() {
+      const inp = document.getElementById('cfg-profit-usd');
+      const preview = document.getElementById('global-profit-preview');
+      if (!preview) return;
+      const rawVal = inp ? parseFloat(inp.value) : Number(state.globalProfitUsd || 0);
+      const val = Number.isFinite(rawVal) && rawVal >= 0 ? Number(rawVal.toFixed(2)) : 0;
+      const count = Array.isArray(state.products) ? state.products.length : 0;
+      if (val > 0) {
+        preview.textContent = `តម្លៃលក់ = តម្លៃដើម + $${val.toFixed(2)} (អនុវត្តលើផលិតផលទាំងអស់ • ${count} មុខ)`;
+      } else {
+        preview.textContent = `តម្លៃលក់ = តម្លៃដើម + $0.00 (ប្រើតម្លៃដើមសុទ្ធលើផលិតផលទាំង ${count} មុខ)`;
+      }
+    }
+
+    function updateGlobalProfitUI() {
+      const profitUsd = Math.max(0, Number(Number(state.globalProfitUsd || 0).toFixed(2)));
+      const inp = document.getElementById('cfg-profit-usd');
+      const badge = document.getElementById('global-profit-badge');
+      if (inp && document.activeElement !== inp) {
+        inp.value = profitUsd > 0 ? profitUsd.toFixed(2) : '0';
+      }
+      if (badge) {
+        if (profitUsd > 0) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0 tabular-nums';
+          badge.textContent = `Active: +$${profitUsd.toFixed(2)} USD`;
+        } else {
+          badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-stone-100 text-stone-600 border border-stone-200 shrink-0 tabular-nums';
+          badge.textContent = 'Base Price (+$0.00)';
+        }
+      }
+      updateGlobalProfitPreview();
+    }
+
+    async function applyGlobalProfitUsd(overrideAmount = null) {
+      const inp = document.getElementById('cfg-profit-usd');
+      const rawVal = overrideAmount !== null ? Number(overrideAmount) : parseFloat(inp ? inp.value : '0');
+      if (!Number.isFinite(rawVal) || rawVal < 0) {
+        showToast('សូមបញ្ចូលចំនួនប្រាក់ចំណេញ (+ $ USD) >= 0 ឱ្យត្រឹមត្រូវ!', '⚠️');
+        if (inp) inp.focus();
+        return;
+      }
+
+      const addUsd = Number(Math.min(10000, rawVal).toFixed(2));
+      state.globalProfitUsd = addUsd;
+      applyProfitMarkupToProducts(state.products, addUsd);
+
+      safeWriteLS(sKey('global_profit_usd'), addUsd.toFixed(2));
+      safeWriteLS(sKey('products'), JSON.stringify(state.products || []));
+
+      if (inp) inp.value = addUsd > 0 ? addUsd.toFixed(2) : '0';
+      updateGlobalProfitUI();
+      renderProducts();
+      renderAdminProducts();
+      renderAdminDashboard();
+      if (typeof activeProduct !== 'undefined' && activeProduct) {
+        activeProduct = state.products.find(p => p.id === activeProduct.id) || activeProduct;
+        renderProductModalContent();
+      }
+      renderCartItems();
+
+      // Persist to SQLite app_config (gracefully ignored on static-only hosting)
+      try {
+        await fetch('/api/config/profit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            global_profit_usd: addUsd,
+            products: state.products
+          })
+        });
+      } catch (e) {}
+
+      addAuditLog('GLOBAL_PROFIT_UPDATED', `Set global fixed profit markup to +$${addUsd.toFixed(2)} across ${state.products.length} products`);
+      playSfx('success');
+      triggerHaptic('light');
+      if (addUsd > 0) {
+        showToast(`💰 បានបន្ថែមប្រាក់ចំណេញ +$${addUsd.toFixed(2)} លើផលិតផលទាំង ${state.products.length} មុខ!`, '✅');
+      } else {
+        showToast(`↺ បានត្រឡប់តម្លៃផលិតផលទាំងអស់មកតម្លៃដើម (+$0.00) វិញ!`, '✅');
+      }
+    }
+
+    function resetGlobalProfitUsd() {
+      const inp = document.getElementById('cfg-profit-usd');
+      if (inp) inp.value = '0';
+      applyGlobalProfitUsd(0);
+    }
+
+    async function resetFactoryDefaultData() {
+      const ok = confirm(
+        'តើអ្នកពិតជាចង់កំណត់ទិន្នន័យទាំងអស់ទៅជា Factory Defaults មែនទេ?\n\n' +
+        '• ផលិតផល និងតម្លៃដែលបានកែនឹងត្រឡប់មកបញ្ជីដើម\n' +
+        '• Admin PIN, Support Handle, និងការកំណត់ហាងនឹងត្រឡប់មកលំនាំដើម\n' +
+        '• កន្ត្រក និងការកំណត់ Local លើឧបករណ៍នេះនឹងត្រូវសម្អាត'
+      );
+      if (!ok) return;
+
+      try {
+        await fetch('/api/config/store-data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reset: true })
+        });
+      } catch (e) {}
+
+      // Clear namespaced user & store keys + legacy keys
+      try {
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && (k.startsWith(USER_STORAGE_PREFIX) || k.startsWith(STORE_STORAGE_PREFIX) || k.startsWith('nexus_'))) {
+            toRemove.push(k);
+          }
+        }
+        toRemove.forEach(k => localStorage.removeItem(k));
+      } catch (e) {}
+
+      // Clear Telegram CloudStorage keys if present
+      const cs = getTgCloudStorage();
+      if (cs && typeof cs.removeItems === 'function') {
+        try { cs.removeItems(['ts_prefs', 'ts_rewards', 'ts_cart', 'ts_orders'], () => {}); } catch (e) {}
+      }
+
+      // Restore clean in-memory defaults
+      state.globalProfitUsd = 0;
+      state.products = cloneDefaultProducts();
+      safeWriteLS(sKey('global_profit_usd'), '0.00');
+      safeWriteLS(sKey('catalog_seed_version'), CATALOG_SEED_VERSION);
+      safeWriteLS(sKey('products'), JSON.stringify(state.products));
+      state.adminPin = '1234';
+      state.khqrConfig = { baseKhqr: BASE_ABA_STATIC_KHQR, merchantName: 'Tubstore', qrEnabled: false };
+      state.walletCfg = {
+        binanceId: '123456789',
+        usdtAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+        supportHandle: '@RomThanun',
+        channelHandle: '@RomThanun'
+      };
+      state.externalSync = { enabled: false, url: '', authType: 'bearer', markupPct: 0, count: 0, lastSync: '', hasApiKey: false };
+      state.cart = [];
+      state.orders = [];
+      state.favorites = [];
+      state.restockAlerts = [];
+      state.walletBalance = 0;
+      state.deposits = [];
+      state.points = 120;
+      state.freeSpins = 1;
+      state.streakDays = 3;
+      state.checkedInDate = '';
+      state.checkedInToday = false;
+      state.coupons = [{ code: 'WELCOME10', label: '10% OFF First Order', type: 'percent', value: 10 }];
+      state.lang = 'km';
+      state.currency = 'USD';
+      state.viewMode = 'grid';
+      state.accentTheme = 'orange';
+      state.bgTheme = 'christmas';
+      state.hapticEnabled = true;
+      state.sfxEnabled = true;
+      state.auditLogs = [];
+
+      addAuditLog('FACTORY_RESET', 'Admin manually reset store and local data to factory defaults');
+      updatePreferencesUI();
+      updateAdminQrToggleUI();
+      updateGlobalProfitUI();
+      updateExternalApiStatusUI();
+      updateAllBalances();
+      applyTranslations();
+      syncSupportLinks();
+      renderQuickBrandStrip();
+      renderProducts();
+      renderAdminProducts();
+      renderAdminDashboard();
+      renderOrderHistory();
+      updateCartBadges();
+      renderCartItems();
+      updateRewardsUI();
+      renderAccountView();
+      showToast('🔄 បានកំណត់ទិន្នន័យទាំងអស់ទៅជា Factory Defaults រួចរាល់!', '✅');
+    }
+
     function updateAdminPin() {
       const val = document.getElementById('new-admin-pin').value.trim();
       if (val.length < 4) {
@@ -4096,7 +4835,8 @@
         return;
       }
       state.adminPin = val;
-      localStorage.setItem('nexus_admin_pin', val);
+      safeWriteLS(sKey('admin_pin'), val);
+      saveStoreConfigToBackend({ admin_pin: val });
       document.getElementById('new-admin-pin').value = '';
       addAuditLog('PIN_CHANGED', 'Admin updated security PIN');
       showToast('បានផ្លាស់ប្តូរ Admin PIN ដោយជោគជ័យ!', '🔐');
@@ -4132,7 +4872,7 @@
       const bakongToken = document.getElementById('cfg-bakong-token') ? document.getElementById('cfg-bakong-token').value.trim() : '';
       const webhookUrl = document.getElementById('cfg-webhook-url') ? document.getElementById('cfg-webhook-url').value.trim() : '';
       state.botConfig = { token, chatId, webhookUrl, bakongToken };
-      localStorage.setItem('nexus_bot_cfg', JSON.stringify(state.botConfig));
+      safeWriteLS(sKey('bot_cfg'), JSON.stringify(state.botConfig));
       syncBackendTelegramConfig();
       updateBotAlertBadge();
       addAuditLog('BOT_CONFIG_SAVED', 'Telegram Bot / Bakong Open API settings updated');
@@ -4171,7 +4911,7 @@
       const merchantName = document.getElementById('cfg-merchant-name').value.trim() || 'Tubstore';
       const qrEnabled = state.khqrConfig && typeof state.khqrConfig.qrEnabled === 'boolean' ? state.khqrConfig.qrEnabled : true;
       state.khqrConfig = { baseKhqr, merchantName, qrEnabled };
-      localStorage.setItem('nexus_khqr_cfg', JSON.stringify(state.khqrConfig));
+      safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
 
       const binanceId = document.getElementById('cfg-binance-id') ? document.getElementById('cfg-binance-id').value.trim() : state.walletCfg.binanceId;
       const usdtAddress = document.getElementById('cfg-usdt-address') ? document.getElementById('cfg-usdt-address').value.trim() : state.walletCfg.usdtAddress;
@@ -4183,7 +4923,8 @@
         supportHandle: supportHandle || '@RomThanun',
         channelHandle: channelHandle || '@RomThanun'
       };
-      localStorage.setItem('nexus_wallet_cfg', JSON.stringify(state.walletCfg));
+      safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
+      saveStoreConfigToBackend({ khqr_cfg: state.khqrConfig, wallet_cfg: state.walletCfg });
       syncSupportLinks();
       addAuditLog('PAYMENT_CONFIG_SAVED', `KHQR Merchant: ${merchantName}, Support: ${state.walletCfg.supportHandle}`);
       showToast('បានរក្សាទុក Payment & Support Settings ជោគជ័យ!', '🏦');
@@ -4374,8 +5115,10 @@
       const next = !(state.khqrConfig && state.khqrConfig.qrEnabled !== false);
       qrToggleInFlight = true;
       state.khqrConfig.qrEnabled = next;
-      localStorage.setItem('nexus_khqr_cfg', JSON.stringify(state.khqrConfig));
+      safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
+      saveStoreConfigToBackend({ khqr_cfg: state.khqrConfig });
       updateAdminQrToggleUI();
+      updateGlobalProfitUI();
       renderCartItems();
       if (typeof activeProduct !== 'undefined' && activeProduct) {
         renderProductModalContent();
@@ -5401,7 +6144,7 @@
       };
       state.deposits.unshift(deposit);
       if (state.deposits.length > 20) state.deposits.pop();
-      localStorage.setItem('nexus_deposits', JSON.stringify(state.deposits));
+      saveUserState();
 
       addAuditLog('DEPOSIT_PENDING', `${method} $${amt.toFixed(2)} (Ref: ${ref}) awaiting admin check`);
       updateAllBalances();

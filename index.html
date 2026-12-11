@@ -1305,9 +1305,17 @@
           <i data-lucide="zap" class="w-3.5 h-3.5 text-orange-500"></i>
           <span data-i18n="catAI">ឧបករណ៍ AI</span>
         </button>
+        <button type="button" onclick="setCategory('creative')" data-cat="creative" class="cat-btn px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap bg-white text-stone-700 border border-stone-200 hover:border-amber-300 shadow-sm transition flex items-center gap-1.5">
+          <span>🎨</span>
+          <span data-i18n="catCreative">ការរចនា</span>
+        </button>
         <button type="button" onclick="setCategory('account')" data-cat="account" class="cat-btn px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap bg-white text-stone-700 border border-stone-200 hover:border-amber-300 shadow-sm transition flex items-center gap-1.5">
           <span>❖</span>
           <span data-i18n="catAccount">គណនី</span>
+        </button>
+        <button type="button" onclick="setCategory('entertainment')" data-cat="entertainment" class="cat-btn px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap bg-white text-stone-700 border border-stone-200 hover:border-amber-300 shadow-sm transition flex items-center gap-1.5">
+          <span>🎬</span>
+          <span data-i18n="catEntertainment">ការកម្សាន្ត</span>
         </button>
         <button type="button" onclick="setCategory('vpn')" data-cat="vpn" class="cat-btn px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap bg-white text-stone-700 border border-stone-200 hover:border-amber-300 shadow-sm transition flex items-center gap-1.5">
           <span>🛡️</span>
@@ -1753,13 +1761,82 @@
 
       <!-- ADMIN SUB-VIEW 2: PRODUCT & PRICE MANAGER -->
       <div id="admin-panel-products" class="hidden space-y-4">
+        <!-- External Product API Sync Card -->
+        <div class="clean-panel rounded-3xl p-4 sm:p-5 border border-sky-200/80 space-y-3.5">
+          <div class="flex flex-wrap items-start justify-between gap-2.5">
+            <div class="flex items-start gap-2.5 min-w-0">
+              <div class="w-9 h-9 rounded-xl bg-sky-50 border border-sky-200 text-sky-600 flex items-center justify-center shrink-0 text-base">
+                🔌
+              </div>
+              <div class="min-w-0">
+                <h3 class="text-sm sm:text-base font-extrabold text-stone-900">🔌 ភ្ជាប់ External Product API (Sync Products)</h3>
+                <p class="text-[11px] sm:text-xs text-stone-500 mt-0.5">ទាញបញ្ជីផលិតផល តម្លៃ និងព័ត៌មានលម្អិតដោយស្វ័យប្រវត្តិពី Mini App / API ផ្សេងតាមរយៈ API Key (Server-side Proxy)។</p>
+              </div>
+            </div>
+            <span id="ext-api-status-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-stone-100 text-stone-600 border border-stone-200 shrink-0">
+              <span id="ext-api-status-dot" class="w-2 h-2 rounded-full bg-stone-400"></span>
+              <span id="ext-api-status-label">Not Connected</span>
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="sm:col-span-2">
+              <label for="cfg-ext-api-url" class="block text-[11px] font-bold text-stone-600 mb-1">External API URL</label>
+              <input type="url" id="cfg-ext-api-url" placeholder="https://example.com/api/products" class="w-full px-3.5 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono text-stone-900 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 transition" />
+            </div>
+
+            <div>
+              <label for="cfg-ext-api-key" class="block text-[11px] font-bold text-stone-600 mb-1">API Key (Stored Privately on Server)</label>
+              <div class="relative">
+                <input type="password" id="cfg-ext-api-key" placeholder="sk_live_... (optional if public API)" class="w-full pr-10 pl-3.5 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono text-stone-900 focus:outline-none focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 transition" />
+                <button type="button" onclick="toggleExtApiKeyVisibility()" class="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700" aria-label="Show or hide API Key">
+                  <i data-lucide="eye" class="w-4 h-4"></i>
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label for="cfg-ext-api-auth" class="block text-[11px] font-bold text-stone-600 mb-1">Auth Header Type</label>
+                <select id="cfg-ext-api-auth" class="w-full px-3 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-semibold text-stone-900 focus:outline-none focus:border-sky-400">
+                  <option value="bearer">Bearer (Authorization)</option>
+                  <option value="x-api-key">X-API-Key Header</option>
+                  <option value="query">Query Param (?api_key=)</option>
+                </select>
+              </div>
+              <div>
+                <label for="cfg-ext-markup" class="block text-[11px] font-bold text-stone-600 mb-1">Markup / Profit % (Optional)</label>
+                <input type="number" id="cfg-ext-markup" min="0" max="500" step="0.5" value="0" placeholder="0" class="w-full px-3 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-bold text-stone-900 tabular-nums focus:outline-none focus:border-sky-400" />
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="btn-ext-sync-now" onclick="syncExternalProducts()" class="px-4 py-2 rounded-full accent-gradient hover:brightness-105 text-white text-xs font-bold shadow-sm transition flex items-center gap-1.5">
+                <span>💾</span>
+                <span>Save &amp; Sync Now</span>
+              </button>
+              <button type="button" id="btn-ext-reset-local" onclick="resetToLocalProducts()" class="px-3.5 py-2 rounded-full bg-stone-100 hover:bg-stone-200 border border-stone-200 text-stone-700 text-xs font-bold transition flex items-center gap-1.5">
+                <span>🔄</span>
+                <span>Reset to Local Catalog</span>
+              </button>
+            </div>
+            <div id="ext-api-meta-line" class="text-[11px] font-medium text-stone-500 tabular-nums">
+              Synced: <strong id="ext-api-synced-count" class="text-stone-800">0</strong> products • Last sync: <span id="ext-api-last-sync">Never</span>
+            </div>
+          </div>
+        </div>
+
         <div class="clean-panel rounded-3xl p-4 sm:p-5 space-y-3">
           <h3 class="text-sm font-bold text-stone-900">➕ បន្ថែមផលិតផលថ្មី (Add New Product)</h3>
           <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
             <input type="text" id="new-prod-name" placeholder="ឈ្មោះផលិតផល (ឧ. Midjourney Pro)" class="px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-900 focus:outline-none focus:border-amber-400" />
             <select id="new-prod-cat" class="px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-900 focus:outline-none focus:border-amber-400">
               <option value="ai">ឧបករណ៍ AI (AI Tools)</option>
+              <option value="creative">ការរចនា (Creative &amp; Design)</option>
               <option value="account">គណនី (Accounts)</option>
+              <option value="entertainment">ការកម្សាន្ត (Entertainment)</option>
               <option value="vpn">VPN &amp; Proxy</option>
               <option value="key">Software Keys</option>
             </select>
@@ -1769,6 +1846,49 @@
             </button>
           </div>
         </div>
+        <!-- Global Fixed Profit Markup (+ $ USD) Card -->
+        <div class="clean-panel rounded-3xl p-4 sm:p-5 border border-emerald-200/80 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <div class="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center shrink-0 text-base">
+                💰
+              </div>
+              <div class="min-w-0">
+                <h3 class="text-sm sm:text-base font-extrabold text-stone-900">💰 កំណត់ប្រាក់ចំណេញបន្ថែម (+ $ USD)</h3>
+                <p class="text-[11px] text-stone-500 mt-0.5">បន្ថែមប្រាក់ចំណេញថេរ (+ $ USD) លើផលិតផលទាំងអស់ក្នុងពេលតែមួយ ដោយរក្សាតម្លៃដើម (Base Price) ទុកជានិច្ច។</p>
+              </div>
+            </div>
+            <span id="global-profit-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-stone-100 text-stone-600 border border-stone-200 shrink-0 tabular-nums">
+              Base Price (+$0.00)
+            </span>
+          </div>
+
+          <div class="flex flex-col sm:flex-row sm:items-end gap-2.5">
+            <div class="flex-1 min-w-0">
+              <label for="cfg-profit-usd" class="block text-[11px] font-bold text-stone-600 mb-1">បន្ថែមចំណេញ (+ $ USD)</label>
+              <div class="relative">
+                <span class="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-extrabold text-emerald-600">+$</span>
+                <input type="number" id="cfg-profit-usd" step="0.05" min="0" value="0" placeholder="e.g. 0.50 or 1.00" oninput="updateGlobalProfitPreview()" onkeydown="if(event.key==='Enter'){event.preventDefault();applyGlobalProfitUsd();}" class="w-full pl-9 pr-12 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-extrabold text-stone-900 tabular-nums focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 transition" />
+                <span class="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-stone-400">USD</span>
+              </div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button type="button" id="btn-apply-profit-usd" onclick="applyGlobalProfitUsd()" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-sm transition flex items-center gap-1.5">
+                <span>💰</span>
+                <span>Apply (+ $)</span>
+              </button>
+              <button type="button" id="btn-reset-profit-usd" onclick="resetGlobalProfitUsd()" class="px-3.5 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-200 text-stone-700 text-xs font-bold transition flex items-center gap-1">
+                <span>↺</span>
+                <span>Reset ($0)</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="global-profit-preview" class="px-3 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-[11px] font-semibold text-emerald-800 tabular-nums">
+            តម្លៃលក់ = តម្លៃដើម + $0.00 (អនុវត្តលើផលិតផលទាំងអស់)
+          </div>
+        </div>
+
         <div id="admin-products-list" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
       </div>
 
@@ -1932,6 +2052,18 @@ async def on_webapp_order(message: types.Message):
             <input type="password" maxlength="6" id="new-admin-pin" placeholder="បញ្ចូល PIN ថ្មី (4-6 ខ្ទង់)" class="flex-1 px-3.5 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm text-stone-900 tracking-widest focus:outline-none focus:border-amber-400" />
             <button onclick="updateAdminPin()" class="px-5 py-2.5 rounded-full bg-gradient-to-r from-amber-500 to-orange-500 text-white text-xs font-bold">
               ប្តូរលេខកូដ PIN
+            </button>
+          </div>
+        </div>
+
+        <div class="clean-panel rounded-3xl p-5 border border-rose-200/80 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <h3 class="text-sm sm:text-base font-bold text-rose-600">🔄 Reset Default Data (Factory Reset)</h3>
+              <p class="text-xs text-stone-500 mt-0.5">ទិន្នន័យទាំងអស់ត្រូវបានរក្សាទុកជាអចិន្ត្រៃយ៍ដោយស្វ័យប្រវត្តិ (Local + CloudStorage + SQLite)។ ចុចប៊ូតុងនេះតែពេលអ្នកចង់កំណត់ទិន្នន័យទាំងអស់មកលំនាំដើមវិញប៉ុណ្ណោះ។</p>
+            </div>
+            <button type="button" id="btn-factory-reset-data" onclick="resetFactoryDefaultData()" class="px-4 py-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shadow-sm transition shrink-0">
+              🔄 Reset Default Data
             </button>
           </div>
         </div>
@@ -2470,7 +2602,9 @@ async def on_webapp_order(message: types.Message):
               <label class="block text-xs font-bold text-stone-700 mb-1">ប្រភេទ (Category)</label>
               <select id="edit-prod-cat" class="w-full px-3 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-900 focus:outline-none focus:border-amber-400">
                 <option value="ai">ឧបករណ៍ AI (AI Tools)</option>
+                <option value="creative">ការរចនា (Creative &amp; Design)</option>
                 <option value="account">គណនី (Accounts)</option>
+                <option value="entertainment">ការកម្សាន្ត (Entertainment)</option>
                 <option value="vpn">VPN &amp; Proxy</option>
                 <option value="key">Software Keys</option>
               </select>
@@ -2591,7 +2725,7 @@ async def on_webapp_order(message: types.Message):
 
   </div>
 
-  <script src="js/tubstore-products.js?v=20261211k"></script>
-  <script src="js/tubstore-app.js?v=20261211k"></script>
+  <script src="js/tubstore-products.js?v=20261211p"></script>
+  <script src="js/tubstore-app.js?v=20261211p"></script>
 </body>
 </html>

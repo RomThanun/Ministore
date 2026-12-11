@@ -14,6 +14,7 @@ import html
 import json
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import khqr_generator
 import receipt_bot
@@ -1443,6 +1444,806 @@ def telegram_callback_poll_loop() -> None:
         time.sleep(2.5)
 
 
+# =============================================================================
+# EXTERNAL PRODUCT API PROXY & SMART JSON NORMALIZER
+# =============================================================================
+_EXT_CATEGORY_META: Dict[str, Dict[str, str]] = {
+    "ai": {
+        "tag": "AI TOOL",
+        "accent": "from-blue-500 to-indigo-500",
+        "badgeClass": "bg-sky-50 text-sky-700 border-sky-200",
+        "tileBg": "bg-slate-50/80",
+    },
+    "account": {
+        "tag": "ACCOUNT",
+        "accent": "from-violet-500 to-fuchsia-500",
+        "badgeClass": "bg-violet-50 text-violet-700 border-violet-200",
+        "tileBg": "bg-slate-50/80",
+    },
+    "vpn": {
+        "tag": "VPN",
+        "accent": "from-emerald-500 to-teal-500",
+        "badgeClass": "bg-emerald-50 text-emerald-700 border-emerald-200",
+        "tileBg": "bg-slate-50/80",
+    },
+    "key": {
+        "tag": "SOFTWARE KEY",
+        "accent": "from-amber-500 to-orange-500",
+        "badgeClass": "bg-amber-50 text-amber-700 border-amber-200",
+        "tileBg": "bg-slate-50/80",
+    },
+}
+
+
+def _parse_price_number(val: Any) -> Optional[float]:
+    """Parse a float price from numbers or strings like '$4.50' or '4.50 USD'."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val >= 0 else None
+    s = str(val).strip()
+    if not s:
+        return None
+    cleaned = re.sub(r"[^0-9.\-]", "", s.replace(",", ""))
+    if not cleaned:
+        return None
+    try:
+        num = float(cleaned)
+        return num if num >= 0 else None
+    except ValueError:
+        return None
+
+
+def _get_global_profit_usd() -> float:
+    """Read persisted global fixed profit markup (+ $ USD) from SQLite app_config."""
+    try:
+        val = float(get_config("global_profit_usd", "0") or "0")
+        return round(max(0.0, min(10000.0, val)), 2)
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _apply_markup(price: float, markup_pct: float, profit_usd: float = 0.0) -> float:
+    """Apply optional percentage profit markup and fixed USD profit to a base price."""
+    base = max(0.0, float(price))
+    pct = max(0.0, float(markup_pct))
+    add_usd = max(0.0, float(profit_usd))
+    after_pct = base * (1.0 + pct / 100.0) if pct > 0 else base
+    return round(after_pct + add_usd, 2)
+
+
+def _apply_profit_to_products_list(products: List[Dict[str, Any]], profit_usd: float) -> List[Dict[str, Any]]:
+    """Recalculate every plan's price from its preserved basePrice without compounding."""
+    add_usd = round(max(0.0, float(profit_usd or 0.0)), 2)
+    for prod in products:
+        if not isinstance(prod, dict):
+            continue
+        plans = prod.get("plans")
+        if not isinstance(plans, list):
+            continue
+        for pl in plans:
+            if not isinstance(pl, dict):
+                continue
+            cur_price = _parse_price_number(pl.get("price"))
+            base_price = _parse_price_number(pl.get("basePrice"))
+            if base_price is None:
+                base_price = round(cur_price if cur_price is not None else 0.0, 2)
+                pl["basePrice"] = base_price
+            else:
+                base_price = round(base_price, 2)
+                pl["basePrice"] = base_price
+            pl["price"] = round(base_price + add_usd, 2)
+
+            raw_orig = pl.get("origPrice") if pl.get("origPrice") is not None else pl.get("originalPrice")
+            base_orig = _parse_price_number(pl.get("baseOrigPrice"))
+            if base_orig is None and raw_orig is not None:
+                parsed_orig = _parse_price_number(raw_orig)
+                if parsed_orig is not None and parsed_orig > 0:
+                    base_orig = round(parsed_orig, 2)
+                    pl["baseOrigPrice"] = base_orig
+            if base_orig is not None and base_orig > 0:
+                new_orig = round(base_orig + add_usd, 2)
+                pl["origPrice"] = new_orig
+                if "originalPrice" in pl:
+                    pl["originalPrice"] = new_orig
+    return products
+
+
+def _normalize_ext_category(raw_cat: Any) -> str:
+    """Map external category/type strings into Tubstore's 4 store tabs."""
+    s = str(raw_cat or "").strip().lower()
+    if not s:
+        return "ai"
+    if any(k in s for k in ("vpn", "proxy", "v2ray", "tunnel", "network")):
+        return "vpn"
+    if any(k in s for k in ("key", "license", "cdkey", "windows", "office", "software", "serial")):
+        return "key"
+    if any(k in s for k in ("account", "acc", "entertain", "stream", "creative", "video", "design", "music", "game", "social", "netflix", "spotify", "canva", "capcut", "youtube", "telegram")):
+        return "account"
+    if any(k in s for k in ("ai", "gpt", "gemini", "claude", "llm", "bot", "tool")):
+        return "ai"
+    return "ai"
+
+
+def _extract_raw_product_list(raw_data: Any) -> List[Dict[str, Any]]:
+    """Detect and extract a list of product dicts from common API envelope shapes."""
+    if isinstance(raw_data, list):
+        return [item for item in raw_data if isinstance(item, dict)]
+    if isinstance(raw_data, dict):
+        for key in ("products", "data", "items", "results", "records", "catalog", "list"):
+            val = raw_data.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+            if isinstance(val, dict):
+                for sub_key in ("products", "items", "data", "results", "list"):
+                    sub_val = val.get(sub_key)
+                    if isinstance(sub_val, list):
+                        return [item for item in sub_val if isinstance(item, dict)]
+    return []
+
+
+def _build_ext_icon_svg(image_url: str, product_name: str) -> str:
+    """Build a safe HTML img/SVG tile for a synced external product."""
+    clean_url = str(image_url or "").strip()
+    if clean_url and (
+        clean_url.startswith("https://")
+        or clean_url.startswith("http://")
+        or (clean_url.startswith("/") and not clean_url.startswith("//"))
+        or clean_url.startswith("assets/")
+    ):
+        safe_src = html.escape(clean_url, quote=True)
+        safe_alt = html.escape(product_name or "Product", quote=True)
+        return (
+            f'<img src="{safe_src}" alt="{safe_alt}" loading="lazy" '
+            f'class="w-full h-full rounded-2xl object-cover shadow-sm" />'
+        )
+    return (
+        '<svg class="w-9 h-9 text-sky-500" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>'
+        '<polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>'
+        '</svg>'
+    )
+
+
+def _extract_string_list(raw_val: Any) -> List[str]:
+    """Convert list or newline-delimited string into a clean list of strings."""
+    if isinstance(raw_val, list):
+        return [str(x).strip() for x in raw_val if str(x).strip()]
+    if isinstance(raw_val, str) and raw_val.strip():
+        return [ln.strip("•-* \t") for ln in raw_val.splitlines() if ln.strip()]
+    return []
+
+
+def normalize_external_products(
+    raw_data: Any,
+    markup_pct: float = 0.0,
+    profit_usd: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Normalize arbitrary external store API payloads into Tubstore's product schema."""
+    raw_items = _extract_raw_product_list(raw_data)
+    normalized: List[Dict[str, Any]] = []
+
+    for idx, item in enumerate(raw_items):
+        raw_id = item.get("id") or item.get("_id") or item.get("sku") or item.get("slug") or item.get("code")
+        prod_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"ext-{idx + 1}"
+
+        raw_name = item.get("name") or item.get("title") or item.get("product_name") or item.get("label") or ""
+        name = str(raw_name).strip()
+        if not name:
+            continue
+
+        raw_desc_km = (
+            item.get("descKm")
+            or item.get("description_km")
+            or item.get("description")
+            or item.get("detail")
+            or item.get("details")
+            or item.get("summary")
+            or item.get("desc")
+            or name
+        )
+        raw_desc_en = (
+            item.get("descEn")
+            or item.get("description_en")
+            or item.get("description")
+            or item.get("detail")
+            or item.get("details")
+            or item.get("summary")
+            or item.get("desc")
+            or name
+        )
+        desc_km = str(raw_desc_km).strip()
+        desc_en = str(raw_desc_en).strip()
+
+        raw_image = (
+            item.get("image")
+            or item.get("image_url")
+            or item.get("icon")
+            or item.get("logo")
+            or item.get("thumbnail")
+            or item.get("photo")
+            or item.get("img")
+            or ""
+        )
+        image_url = str(raw_image).strip()
+
+        category = _normalize_ext_category(item.get("category") or item.get("type") or item.get("group"))
+        cat_meta = _EXT_CATEGORY_META.get(category, _EXT_CATEGORY_META["ai"])
+
+        # Stock / availability normalization
+        raw_stock = item.get("stockCount")
+        if raw_stock is None:
+            raw_stock = item.get("stock")
+        if raw_stock is None:
+            raw_stock = item.get("quantity")
+        if raw_stock is None:
+            raw_stock = item.get("qty")
+        if raw_stock is None:
+            raw_stock = item.get("stock_count")
+
+        raw_in_stock = item.get("inStock")
+        if raw_in_stock is None:
+            raw_in_stock = item.get("in_stock")
+        if raw_in_stock is None:
+            raw_in_stock = item.get("available")
+
+        if isinstance(raw_stock, bool):
+            stock_count = 99 if raw_stock else 0
+        elif raw_stock is not None:
+            try:
+                stock_count = max(0, int(float(raw_stock)))
+            except (ValueError, TypeError):
+                stock_count = 10
+        elif isinstance(raw_in_stock, bool):
+            stock_count = 99 if raw_in_stock else 0
+        else:
+            stock_count = 99
+
+        if isinstance(raw_in_stock, bool):
+            in_stock = raw_in_stock and stock_count > 0
+        else:
+            in_stock = stock_count > 0
+
+        features_km = _extract_string_list(item.get("featuresKm") or item.get("features") or item.get("highlights"))
+        features_en = _extract_string_list(item.get("featuresEn") or item.get("features") or item.get("highlights"))
+        if not features_km:
+            features_km = [desc_km]
+        if not features_en:
+            features_en = [desc_en]
+
+        how_to_km = _extract_string_list(item.get("howToUseKm") or item.get("howToUse") or item.get("instructions"))
+        how_to_en = _extract_string_list(item.get("howToUseEn") or item.get("howToUse") or item.get("instructions"))
+        if not how_to_km:
+            how_to_km = [
+                "ជ្រើសរើសកញ្ចប់ដែលអ្នកចង់ទិញ រួចចុចបញ្ជាទិញ",
+                "Admin នឹងពិនិត្យ និងប្រគល់គណនីជូនអ្នកតាម Telegram ភ្លាមៗ",
+            ]
+        if not how_to_en:
+            how_to_en = [
+                "Select your preferred plan and place the order",
+                "Admin will verify and deliver your account via Telegram promptly",
+            ]
+
+        # Plans / Variants / Single Price normalization
+        raw_plans = (
+            item.get("plans")
+            or item.get("variants")
+            or item.get("packages")
+            or item.get("options")
+            or item.get("tiers")
+            or item.get("durations")
+        )
+        plans: List[Dict[str, Any]] = []
+        if isinstance(raw_plans, list) and len(raw_plans) > 0:
+            for p_idx, pl in enumerate(raw_plans):
+                if not isinstance(pl, dict):
+                    continue
+                p_price = _parse_price_number(
+                    pl.get("price")
+                    if pl.get("price") is not None
+                    else (
+                        pl.get("price_usd")
+                        if pl.get("price_usd") is not None
+                        else (pl.get("sale_price") if pl.get("sale_price") is not None else pl.get("amount"))
+                    )
+                )
+                if p_price is None:
+                    continue
+                base_after_pct = _apply_markup(p_price, markup_pct, 0.0)
+                final_price = _apply_markup(p_price, markup_pct, profit_usd)
+                p_orig_raw = _parse_price_number(
+                    pl.get("origPrice")
+                    if pl.get("origPrice") is not None
+                    else (pl.get("originalPrice") if pl.get("originalPrice") is not None else pl.get("original_price"))
+                )
+                p_label_km = str(
+                    pl.get("labelKm") or pl.get("label") or pl.get("name") or pl.get("title") or pl.get("duration") or f"Plan {p_idx + 1}"
+                ).strip()
+                p_label_en = str(
+                    pl.get("labelEn") or pl.get("label") or pl.get("name") or pl.get("title") or pl.get("duration") or p_label_km
+                ).strip()
+                p_short_km = str(pl.get("shortKm") or p_label_km).strip()[:28]
+                p_short_en = str(pl.get("shortEn") or p_label_en).strip()[:28]
+                p_stock_raw = pl.get("stock") if pl.get("stock") is not None else pl.get("quantity")
+                try:
+                    p_stock = max(0, int(float(p_stock_raw))) if p_stock_raw is not None else stock_count
+                except (ValueError, TypeError):
+                    p_stock = stock_count
+
+                plan_obj: Dict[str, Any] = {
+                    "id": str(pl.get("id") or pl.get("sku") or f"{prod_id}-p{p_idx + 1}"),
+                    "shortKm": p_short_km,
+                    "shortEn": p_short_en,
+                    "labelKm": p_label_km,
+                    "labelEn": p_label_en,
+                    "basePrice": base_after_pct,
+                    "price": final_price,
+                    "stock": p_stock,
+                    "features": _extract_string_list(pl.get("features")) or features_km,
+                    "howToUse": _extract_string_list(pl.get("howToUse")) or how_to_km,
+                }
+                if p_orig_raw is not None and p_orig_raw > p_price:
+                    base_orig_after_pct = _apply_markup(p_orig_raw, markup_pct, 0.0)
+                    plan_obj["baseOrigPrice"] = base_orig_after_pct
+                    plan_obj["origPrice"] = _apply_markup(p_orig_raw, markup_pct, profit_usd)
+                plans.append(plan_obj)
+
+        if not plans:
+            single_price = _parse_price_number(
+                item.get("price")
+                if item.get("price") is not None
+                else (
+                    item.get("price_usd")
+                    if item.get("price_usd") is not None
+                    else (
+                        item.get("sale_price")
+                        if item.get("sale_price") is not None
+                        else (item.get("amount") if item.get("amount") is not None else item.get("cost"))
+                    )
+                )
+            )
+            if single_price is None:
+                continue
+            base_after_pct = _apply_markup(single_price, markup_pct, 0.0)
+            final_price = _apply_markup(single_price, markup_pct, profit_usd)
+            s_orig_raw = _parse_price_number(
+                item.get("origPrice")
+                if item.get("origPrice") is not None
+                else (item.get("originalPrice") if item.get("originalPrice") is not None else item.get("original_price"))
+            )
+            duration_lbl = str(item.get("duration") or item.get("period") or "Standard").strip()
+            single_plan: Dict[str, Any] = {
+                "id": f"{prod_id}-p1",
+                "shortKm": duration_lbl[:28],
+                "shortEn": duration_lbl[:28],
+                "labelKm": f"{name} ({duration_lbl})" if duration_lbl != "Standard" else "Standard Plan",
+                "labelEn": f"{name} ({duration_lbl})" if duration_lbl != "Standard" else "Standard Plan",
+                "basePrice": base_after_pct,
+                "price": final_price,
+                "stock": stock_count,
+                "features": features_km,
+                "howToUse": how_to_km,
+            }
+            if s_orig_raw is not None and s_orig_raw > single_price:
+                base_orig_after_pct = _apply_markup(s_orig_raw, markup_pct, 0.0)
+                single_plan["baseOrigPrice"] = base_orig_after_pct
+                single_plan["origPrice"] = _apply_markup(s_orig_raw, markup_pct, profit_usd)
+            plans = [single_plan]
+
+        badge_text = str(item.get("badge") or ("🔌 SYNCED" if in_stock else "OUT OF STOCK")).strip()
+        warranty_tag = str(item.get("warrantyTag") or item.get("warranty") or "Full Warranty").strip()
+        short_label = str(item.get("shortLabel") or name.split()[0]).strip().upper()[:14]
+
+        normalized.append(
+            {
+                "id": prod_id,
+                "source": "external_api",
+                "shortLabel": short_label,
+                "categoryTag": cat_meta["tag"],
+                "name": name,
+                "category": category,
+                "stockCount": stock_count,
+                "inStock": in_stock,
+                "warrantyTag": warranty_tag,
+                "badge": badge_text,
+                "badgeEn": str(item.get("badgeEn") or badge_text).strip(),
+                "badgeClass": cat_meta["badgeClass"],
+                "tileBg": cat_meta["tileBg"],
+                "iconColor": "",
+                "accent": cat_meta["accent"],
+                "descKm": desc_km,
+                "descEn": desc_en,
+                "featuresKm": features_km,
+                "featuresEn": features_en,
+                "howToUseKm": how_to_km,
+                "howToUseEn": how_to_en,
+                "warrantyKm": f"ការធានា (WARRANTY): {warranty_tag}",
+                "warrantyEn": f"WARRANTY: {warranty_tag}",
+                "contactLabelKm": "Telegram @Username ឬ Email (Required):",
+                "contactLabelEn": "Telegram @Username or Email (Required):",
+                "contactHintKm": "Admin នឹងផ្ញើគណនី / ទំនិញជូនទៅកាន់ទំនាក់ទំនងនេះភ្លាមៗ!",
+                "contactHintEn": "Admin will deliver your account / product right to this contact!",
+                "image": image_url,
+                "iconSvg": _build_ext_icon_svg(image_url, name),
+                "plans": plans,
+            }
+        )
+
+    return normalized
+
+
+def fetch_external_api_products(
+    api_url: str,
+    api_key: str = "",
+    auth_type: str = "bearer",
+    markup_pct: float = 0.0,
+    profit_usd: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Server-side proxy call to an external Mini App product API using urllib.request."""
+    clean_url = str(api_url or "").strip()
+    parsed = urllib.parse.urlsplit(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("External API URL must start with http:// or https://")
+
+    auth_mode = str(auth_type or "bearer").strip().lower()
+    if auth_mode not in ("bearer", "x-api-key", "query"):
+        auth_mode = "bearer"
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Tubstore-ProductSync/1.0",
+    }
+    target_url = clean_url
+    clean_key = str(api_key or "").strip()
+    if clean_key:
+        if auth_mode == "bearer":
+            headers["Authorization"] = f"Bearer {clean_key}"
+        elif auth_mode == "x-api-key":
+            headers["X-API-Key"] = clean_key
+        elif auth_mode == "query":
+            q_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            q_pairs = [(k, v) for k, v in q_pairs if k != "api_key"]
+            q_pairs.append(("api_key", clean_key))
+            new_query = urllib.parse.urlencode(q_pairs)
+            target_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+
+    req = urllib.request.Request(target_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_snippet = ""
+        try:
+            err_snippet = exc.read().decode("utf-8", errors="ignore")[:180].strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"External API returned HTTP {exc.code}" + (f": {err_snippet}" if err_snippet else ""))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not connect to External API: {exc.reason}")
+
+    try:
+        raw_json = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        raise RuntimeError("External API did not return valid JSON")
+
+    products = normalize_external_products(raw_json, markup_pct=markup_pct, profit_usd=profit_usd)
+    if not products:
+        raise RuntimeError("API responded with JSON, but no valid products (with name & price) were found")
+    return products
+
+
+def get_external_products_snapshot() -> Dict[str, Any]:
+    """Return cached synced external products and non-secret metadata for GET /api/products/external."""
+    enabled = get_config("ext_api_enabled", "0") == "1"
+    raw_json = get_config("ext_products_json", "[]")
+    try:
+        products = json.loads(raw_json) if raw_json else []
+        if not isinstance(products, list):
+            products = []
+    except Exception:
+        products = []
+    try:
+        markup_pct = float(get_config("ext_markup_pct", "0") or "0")
+    except ValueError:
+        markup_pct = 0.0
+    profit_usd = _get_global_profit_usd()
+
+    return {
+        "ok": True,
+        "enabled": bool(enabled and len(products) > 0),
+        "count": len(products) if enabled else 0,
+        "products": products if enabled else [],
+        "last_sync": get_config("ext_last_sync", ""),
+        "url": get_config("ext_api_url", ""),
+        "auth_type": get_config("ext_api_auth", "bearer") or "bearer",
+        "markup_pct": markup_pct,
+        "global_profit_usd": profit_usd,
+        "has_api_key": bool(get_config("ext_api_key", "").strip()),
+    }
+
+
+def handle_sync_external_api(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Save External API config into SQLite app_config and immediately fetch/normalize products."""
+    if payload.get("reset") is True or payload.get("enabled") is False:
+        set_config("ext_api_enabled", "0")
+        set_config("ext_products_json", "[]")
+        set_config("ext_last_sync", "")
+        log_event("[EXT API] Reset to local catalog")
+        return 200, {
+            "ok": True,
+            "enabled": False,
+            "count": 0,
+            "products": [],
+            "last_sync": "",
+        }
+
+    api_url = str(payload.get("url") or payload.get("ext_api_url") or get_config("ext_api_url", "")).strip()
+    incoming_key = payload.get("api_key") if "api_key" in payload else payload.get("ext_api_key")
+    if incoming_key is not None and str(incoming_key).strip() != "":
+        api_key = str(incoming_key).strip()
+    else:
+        api_key = get_config("ext_api_key", "").strip()
+
+    auth_type = str(payload.get("auth_type") or payload.get("ext_api_auth") or get_config("ext_api_auth", "bearer")).strip().lower()
+    if auth_type not in ("bearer", "x-api-key", "query"):
+        auth_type = "bearer"
+
+    raw_markup = payload.get("markup_pct") if "markup_pct" in payload else payload.get("ext_markup_pct", get_config("ext_markup_pct", "0"))
+    try:
+        markup_pct = max(0.0, min(500.0, float(raw_markup or 0)))
+    except (ValueError, TypeError):
+        markup_pct = 0.0
+
+    if "global_profit_usd" in payload or "profit_usd" in payload:
+        raw_profit = payload.get("global_profit_usd") if "global_profit_usd" in payload else payload.get("profit_usd")
+        try:
+            profit_usd = round(max(0.0, min(10000.0, float(raw_profit or 0))), 2)
+        except (ValueError, TypeError):
+            profit_usd = _get_global_profit_usd()
+        set_config("global_profit_usd", f"{profit_usd:.2f}")
+    else:
+        profit_usd = _get_global_profit_usd()
+
+    if not api_url:
+        return 400, {"ok": False, "error": "Please enter a valid External API URL (https://...)"}
+
+    # Persist settings first (API key stays strictly server-side in SQLite app_config)
+    set_config("ext_api_url", api_url)
+    if incoming_key is not None and str(incoming_key).strip() != "":
+        set_config("ext_api_key", api_key)
+    set_config("ext_api_auth", auth_type)
+    set_config("ext_markup_pct", str(markup_pct))
+
+    try:
+        products = fetch_external_api_products(
+            api_url=api_url,
+            api_key=api_key,
+            auth_type=auth_type,
+            markup_pct=markup_pct,
+            profit_usd=profit_usd,
+        )
+    except Exception as exc:
+        log_event(f"[EXT API SYNC FAILED] url={api_url} err={exc}")
+        return 502, {"ok": False, "error": str(exc)}
+
+    last_sync = fmt_kh_ts(int(time.time()))
+    set_config("ext_products_json", json.dumps(products, ensure_ascii=False))
+    set_config("ext_last_sync", last_sync)
+    set_config("ext_api_enabled", "1")
+    log_event(f"[EXT API SYNC OK] url={api_url} count={len(products)} markup={markup_pct}% profit_usd=+${profit_usd:.2f}")
+
+    return 200, {
+        "ok": True,
+        "enabled": True,
+        "count": len(products),
+        "products": products,
+        "last_sync": last_sync,
+        "url": api_url,
+        "auth_type": auth_type,
+        "markup_pct": markup_pct,
+        "global_profit_usd": profit_usd,
+        "has_api_key": bool(api_key),
+    }
+
+
+def handle_save_global_profit(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Save global fixed profit (+ $ USD) to SQLite app_config and recalculate stored catalogs."""
+    raw_val = payload.get("global_profit_usd") if "global_profit_usd" in payload else payload.get("profit_usd")
+    if raw_val is None:
+        return 400, {"ok": False, "error": "Missing global_profit_usd"}
+    try:
+        profit_usd = float(raw_val)
+    except (ValueError, TypeError):
+        return 400, {"ok": False, "error": "Invalid global_profit_usd number"}
+    if profit_usd < 0:
+        return 400, {"ok": False, "error": "global_profit_usd must be >= 0"}
+
+    profit_usd = round(min(10000.0, profit_usd), 2)
+    set_config("global_profit_usd", f"{profit_usd:.2f}")
+
+    updated_ext = False
+    raw_ext = get_config("ext_products_json", "")
+    if raw_ext:
+        try:
+            ext_prods = json.loads(raw_ext)
+            if isinstance(ext_prods, list) and len(ext_prods) > 0:
+                _apply_profit_to_products_list(ext_prods, profit_usd)
+                set_config("ext_products_json", json.dumps(ext_prods, ensure_ascii=False))
+                updated_ext = True
+        except Exception:
+            pass
+
+    updated_store = False
+    if "products" in payload and isinstance(payload.get("products"), list):
+        prods = payload["products"]
+        _apply_profit_to_products_list(prods, profit_usd)
+        set_config("store_products_json", json.dumps(prods, ensure_ascii=False))
+        updated_store = True
+    else:
+        raw_store = get_config("store_products_json", "")
+        if raw_store:
+            try:
+                store_prods = json.loads(raw_store)
+                if isinstance(store_prods, list) and len(store_prods) > 0:
+                    _apply_profit_to_products_list(store_prods, profit_usd)
+                    set_config("store_products_json", json.dumps(store_prods, ensure_ascii=False))
+                    updated_store = True
+            except Exception:
+                pass
+
+    updated_at = fmt_kh_ts(int(time.time()))
+    set_config("store_updated_at", updated_at)
+    log_event(f"[GLOBAL PROFIT SAVED] profit_usd=+${profit_usd:.2f} updated_store={updated_store} updated_ext={updated_ext}")
+    return 200, {
+        "ok": True,
+        "global_profit_usd": profit_usd,
+        "updated_store": updated_store,
+        "updated_ext": updated_ext,
+        "updated_at": updated_at,
+    }
+
+
+# =============================================================================
+# PERSISTENT STORE DATA & ADMIN SETTINGS (SQLITE app_config)
+# =============================================================================
+def get_store_data_snapshot() -> Dict[str, Any]:
+    """Return persisted Admin store settings & custom product catalog from SQLite app_config."""
+    raw_prods = get_config("store_products_json", "")
+    has_custom_products = False
+    products: List[Dict[str, Any]] = []
+    if raw_prods:
+        try:
+            parsed = json.loads(raw_prods)
+            if isinstance(parsed, list):
+                has_custom_products = True
+                products = parsed
+        except Exception:
+            pass
+
+    wallet_cfg: Optional[Dict[str, Any]] = None
+    raw_wallet = get_config("store_wallet_cfg_json", "")
+    if raw_wallet:
+        try:
+            parsed_w = json.loads(raw_wallet)
+            if isinstance(parsed_w, dict):
+                wallet_cfg = parsed_w
+        except Exception:
+            pass
+
+    khqr_cfg: Optional[Dict[str, Any]] = None
+    raw_khqr = get_config("store_khqr_public_json", "")
+    if raw_khqr:
+        try:
+            parsed_k = json.loads(raw_khqr)
+            if isinstance(parsed_k, dict):
+                khqr_cfg = parsed_k
+        except Exception:
+            pass
+
+    if khqr_cfg is not None:
+        khqr_cfg["qrEnabled"] = get_config("qr_enabled", DEFAULT_QR_ENABLED) != "0"
+
+    ext_snap = get_external_products_snapshot()
+    return {
+        "ok": True,
+        "has_custom_products": has_custom_products,
+        "products": products,
+        "admin_pin": get_config("store_admin_pin", ""),
+        "wallet_cfg": wallet_cfg,
+        "khqr_cfg": khqr_cfg,
+        "qr_enabled": get_config("qr_enabled", DEFAULT_QR_ENABLED) != "0",
+        "global_profit_usd": _get_global_profit_usd(),
+        "external_sync": {
+            "enabled": ext_snap["enabled"],
+            "count": ext_snap["count"],
+            "last_sync": ext_snap["last_sync"],
+            "url": ext_snap["url"],
+            "auth_type": ext_snap["auth_type"],
+            "markup_pct": ext_snap["markup_pct"],
+            "global_profit_usd": ext_snap["global_profit_usd"],
+            "has_api_key": ext_snap["has_api_key"],
+        },
+        "updated_at": get_config("store_updated_at", ""),
+    }
+
+
+def handle_save_store_data(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Persist Admin edits (products, PIN, support/wallet/KHQR config, profit markup) to SQLite app_config."""
+    if payload.get("reset") is True:
+        with DB_LOCK:
+            conn = get_db()
+            conn.executemany(
+                "DELETE FROM app_config WHERE key = ?",
+                [
+                    ("store_products_json",),
+                    ("store_admin_pin",),
+                    ("store_wallet_cfg_json",),
+                    ("store_khqr_public_json",),
+                    ("store_updated_at",),
+                    ("global_profit_usd",),
+                    ("ext_api_enabled",),
+                    ("ext_products_json",),
+                    ("ext_last_sync",),
+                ],
+            )
+            conn.commit()
+        set_config("qr_enabled", DEFAULT_QR_ENABLED)
+        log_event("[STORE DATA RESET] Restored factory defaults in SQLite app_config")
+        return 200, {"ok": True, "reset": True}
+
+    saved_keys: List[str] = []
+
+    if "products" in payload:
+        prods = payload.get("products")
+        if not isinstance(prods, list):
+            return 400, {"ok": False, "error": "products must be a JSON array"}
+        set_config("store_products_json", json.dumps(prods, ensure_ascii=False))
+        saved_keys.append("products")
+
+    if "admin_pin" in payload:
+        pin = str(payload.get("admin_pin") or "").strip()
+        if len(pin) < 4 or len(pin) > 12:
+            return 400, {"ok": False, "error": "admin_pin must be 4-12 characters"}
+        set_config("store_admin_pin", pin)
+        saved_keys.append("admin_pin")
+
+    if "wallet_cfg" in payload and isinstance(payload.get("wallet_cfg"), dict):
+        w = payload["wallet_cfg"]
+        clean_w = {
+            "binanceId": str(w.get("binanceId") or "").strip(),
+            "usdtAddress": str(w.get("usdtAddress") or "").strip(),
+            "supportHandle": str(w.get("supportHandle") or "@RomThanun").strip(),
+            "channelHandle": str(w.get("channelHandle") or "@RomThanun").strip(),
+        }
+        set_config("store_wallet_cfg_json", json.dumps(clean_w, ensure_ascii=False))
+        saved_keys.append("wallet_cfg")
+
+    if "khqr_cfg" in payload and isinstance(payload.get("khqr_cfg"), dict):
+        k = payload["khqr_cfg"]
+        clean_k = {
+            "baseKhqr": str(k.get("baseKhqr") or "").strip(),
+            "merchantName": str(k.get("merchantName") or "Tubstore").strip(),
+            "qrEnabled": bool(k.get("qrEnabled", False)),
+        }
+        set_config("store_khqr_public_json", json.dumps(clean_k, ensure_ascii=False))
+        set_config("qr_enabled", "1" if clean_k["qrEnabled"] else "0")
+        saved_keys.append("khqr_cfg")
+
+    if "global_profit_usd" in payload:
+        try:
+            p_usd = round(max(0.0, min(10000.0, float(payload.get("global_profit_usd") or 0))), 2)
+            set_config("global_profit_usd", f"{p_usd:.2f}")
+            saved_keys.append("global_profit_usd")
+        except (ValueError, TypeError):
+            pass
+
+    updated_at = fmt_kh_ts(int(time.time()))
+    set_config("store_updated_at", updated_at)
+    log_event(f"[STORE DATA SAVED] keys={','.join(saved_keys) or 'none'}")
+    return 200, {"ok": True, "saved_keys": saved_keys, "updated_at": updated_at}
+
+
 class TubstoreHandler(SimpleHTTPRequestHandler):
     """Serve static Mini App files alongside Bakong KHQR verification API routes."""
 
@@ -1479,6 +2280,7 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
                     "qr_enabled": is_qr_enabled(),
                     "qr_env_configured": bool(_QR_ENV_RAW),
                     "bakong_configured": bool(get_config("bakong_token", "").strip()),
+                    "global_profit_usd": _get_global_profit_usd(),
                 },
             )
             return
@@ -1614,6 +2416,14 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             self._send_json(200, r)
             return
 
+        if self.path.startswith("/api/config/store-data"):
+            self._send_json(200, get_store_data_snapshot())
+            return
+
+        if self.path.startswith("/api/products/external"):
+            self._send_json(200, get_external_products_snapshot())
+            return
+
         if self.path.startswith("/api/debug/payments"):
             self._send_json(200, build_debug_snapshot())
             return
@@ -1689,6 +2499,30 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
                 conn.commit()
             log_event(f"[ORDER DELETED] order={order_id} deleted={cur.rowcount}")
             self._send_json(200, {"ok": True, "deleted": cur.rowcount})
+            return
+
+        if path == "/api/config/store-data":
+            try:
+                status, res = handle_save_store_data(payload)
+                self._send_json(status, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/config/profit":
+            try:
+                status, res = handle_save_global_profit(payload)
+                self._send_json(status, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/config/external-api":
+            try:
+                status, res = handle_sync_external_api(payload)
+                self._send_json(status, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
             return
 
         if path in ("/api/config/telegram", "/api/config/payment"):
