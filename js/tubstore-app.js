@@ -455,17 +455,29 @@
       };
     }
 
+    function getAdminAuthHeaders() {
+      return {
+        'Content-Type': 'application/json',
+        'X-Admin-Pin': String((typeof state !== 'undefined' && state && state.adminPin) ? state.adminPin : '')
+      };
+    }
+
     async function syncBackendTelegramConfig() {
+      if (!state || !state.adminUnlocked) return;
       try {
-        await fetch('/api/config/telegram', {
+        const resp = await fetch('/api/config/telegram', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
+          cache: 'no-store',
           body: JSON.stringify({
             bot_token: state.botConfig.token || '',
             chat_id: state.botConfig.chatId || DEFAULT_ADMIN_CHAT_ID,
             bakong_token: state.botConfig.bakongToken || ''
           })
         });
+        if (resp.status === 401) {
+          showToast('🚫 Telegram Config មិនអាចរក្សាទុកបានទេ: Invalid Admin PIN!', '❌');
+        }
       } catch (e) {}
     }
 
@@ -742,46 +754,59 @@
     let liveStoreSyncTimer = null;
     let lastLiveSyncFocusAt = 0;
 
-    async function pushAdminStoreToBackend(options = {}) {
+    async function pushAdminStoreToServer(options = {}) {
       const payload = options.reset
         ? { reset: true }
         : {
             products: state.products || [],
             globalProfitUsd: Number(state.globalProfitUsd || 0),
             khqrConfig: state.khqrConfig,
-            walletCfg: state.walletCfg,
-            ...(options.adminPin ? { admin_pin: options.adminPin } : {})
+            walletCfg: state.walletCfg
           };
 
       adminSaveInFlight = true;
       try {
         const resp = await fetch('/api/store/admin-save', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
           cache: 'no-store',
           body: JSON.stringify(payload)
         });
         const data = await resp.json().catch(() => null);
+        if (resp.status === 401) {
+          const msg = (data && data.error) || 'Invalid Admin PIN';
+          showToast(`🚫 រក្សាទុកបរាជ័យ (${msg}) — សូមដោះសោ Admin ម្តងទៀត!`, '❌');
+          return { ok: false, status: 401, error: msg };
+        }
         if (resp.ok && data && data.ok) {
           if (data.version) {
             state.storeVersion = Number(data.version);
             safeWriteLS(sKey('store_version'), String(state.storeVersion));
           }
+          safeWriteLS(sKey('products'), JSON.stringify(state.products || []));
+          safeWriteLS(sKey('global_profit_usd'), Number(state.globalProfitUsd || 0).toFixed(2));
+          safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig || {}));
+          safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg || {}));
           return { ok: true, version: state.storeVersion };
         }
-        return { ok: false, error: (data && data.error) || `HTTP ${resp.status}` };
+        const errMsg = (data && data.error) || `HTTP ${resp.status}`;
+        showToast(`❌ រក្សាទុកទៅ Server បរាជ័យ (${errMsg}) — ការកែប្រែមិនទាន់លោតទៅ User ផ្សេងទេ!`, '❌');
+        return { ok: false, status: resp.status, error: errMsg };
       } catch (e) {
+        showToast('❌ មិនអាចភ្ជាប់ទៅ Server (/api/store/admin-save) — ការកែប្រែរក្សាទុកបានតែលើឧបករណ៍នេះទេ!', '❌');
         return { ok: false, error: 'backend_unreachable' };
       } finally {
         adminSaveInFlight = false;
       }
     }
 
+    const pushAdminStoreToBackend = pushAdminStoreToServer;
+
     async function saveStoreConfigToBackend(patch) {
       try {
         const resp = await fetch('/api/config/store-data', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
           cache: 'no-store',
           body: JSON.stringify(patch)
         });
@@ -793,10 +818,10 @@
       } catch (e) {}
     }
 
-    function saveAdminProductsPersist() {
+    async function saveAdminProductsPersist() {
       safeWriteLS(sKey('products'), JSON.stringify(state.products || []));
       safeWriteLS(sKey('global_profit_usd'), Number(state.globalProfitUsd || 0).toFixed(2));
-      pushAdminStoreToBackend();
+      return await pushAdminStoreToServer();
     }
 
     function reconcileCartWithLatestProducts() {
@@ -836,30 +861,31 @@
 
         const prevVer = Number(state.storeVersion || 0);
         const serverVer = Number(data.version || 0);
+        const hasServerProducts = Array.isArray(data.products) && data.products.length > 0;
+        const shouldForceReplace = (!isBackgroundPoll && (hasServerProducts || serverVer > 0)) || (serverVer > prevVer) || (serverVer > 0 && serverVer !== prevVer);
 
-        if (isBackgroundPoll && serverVer === prevVer) {
+        if (!shouldForceReplace) {
           return false;
         }
 
-        // Apply Global Profit USD
+        // Force-replace Global Profit USD from server
         if (typeof data.globalProfitUsd === 'number' && Number.isFinite(data.globalProfitUsd) && data.globalProfitUsd >= 0) {
           state.globalProfitUsd = Number(data.globalProfitUsd.toFixed(2));
           safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
         }
 
-        // Apply Global Products (null means Admin hasn't saved custom catalog yet -> keep defaults with active profit)
-        if (Array.isArray(data.products)) {
+        // Force-replace Global Products from server
+        if (Array.isArray(data.products) && data.products.length > 0) {
           state.products = applyProfitMarkupToProducts(data.products, state.globalProfitUsd);
           safeWriteLS(sKey('products'), JSON.stringify(state.products));
-        } else if (data.products === null && isBackgroundPoll && serverVer > prevVer) {
-          // Admin executed Factory Reset on server
+        } else if (data.products === null && serverVer > prevVer) {
           state.products = applyProfitMarkupToProducts(cloneDefaultProducts(), state.globalProfitUsd);
           safeWriteLS(sKey('products'), JSON.stringify(state.products));
         } else if (data.products === null) {
           applyProfitMarkupToProducts(state.products, state.globalProfitUsd);
         }
 
-        // Apply Global KHQR & QR Toggle config
+        // Force-replace Global KHQR & QR Toggle config from server
         if (data.khqrConfig && typeof data.khqrConfig === 'object' && !qrToggleInFlight) {
           const mergedKhqr = { ...state.khqrConfig, ...data.khqrConfig };
           if (!mergedKhqr.baseKhqr || !String(mergedKhqr.baseKhqr).startsWith('000201')) {
@@ -876,7 +902,7 @@
           if (merchInp && document.activeElement !== merchInp) merchInp.value = state.khqrConfig.merchantName;
         }
 
-        // Apply Global Support / Wallet handles
+        // Force-replace Global Support / Wallet handles from server
         if (data.walletCfg && typeof data.walletCfg === 'object') {
           state.walletCfg = { ...state.walletCfg, ...data.walletCfg };
           safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
@@ -933,11 +959,11 @@
         if (!document.hidden) {
           syncPublicStoreFromBackend(true);
         }
-      }, 10000);
+      }, 4000);
 
       window.addEventListener('focus', () => {
         const now = Date.now();
-        if (now - lastLiveSyncFocusAt >= 3000) {
+        if (now - lastLiveSyncFocusAt >= 2000) {
           lastLiveSyncFocusAt = now;
           syncPublicStoreFromBackend(true);
         }
@@ -951,17 +977,8 @@
         const data = await resp.json();
         if (!data || !data.ok) return;
 
-        if (data.admin_pin && String(data.admin_pin).trim().length >= 4) {
-          state.adminPin = String(data.admin_pin).trim();
-          safeWriteLS(sKey('admin_pin'), state.adminPin);
-        }
-
         if (data.external_sync && typeof data.external_sync === 'object') {
-          if (data.version) {
-          state.storeVersion = Number(data.version);
-          safeWriteLS(sKey('store_version'), String(state.storeVersion));
-        }
-        state.externalSync = {
+          state.externalSync = {
             enabled: Boolean(data.external_sync.enabled),
             url: String(data.external_sync.url || ''),
             authType: String(data.external_sync.auth_type || 'bearer'),
@@ -2031,7 +2048,6 @@
       if (document.getElementById('cfg-webhook-url') && state.botConfig.webhookUrl) {
         document.getElementById('cfg-webhook-url').value = state.botConfig.webhookUrl;
       }
-      syncBackendTelegramConfig();
       syncPublicPaymentConfig();
       syncPublicStoreFromBackend(false);
       loadStoreDataFromBackend();
@@ -2238,19 +2254,52 @@
       modal.classList.remove('flex');
     }
 
-    function verifyAdminPin() {
-      const input = document.getElementById('admin-pin-input').value.trim();
-      if (input === state.adminPin) {
+    async function verifyAdminPin() {
+      const inputEl = document.getElementById('admin-pin-input');
+      const input = (inputEl ? inputEl.value : '').trim();
+      if (!input) {
+        showToast('សូមបញ្ចូលលេខកូដ Admin PIN!', '⚠️');
+        return;
+      }
+
+      let verified = false;
+      try {
+        const resp = await fetch('/api/admin/verify-pin', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Admin-Pin': input
+          },
+          cache: 'no-store',
+          body: JSON.stringify({ pin: input })
+        });
+        if (resp.status === 401) {
+          verified = false;
+        } else if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          verified = Boolean(data && data.ok);
+        } else {
+          // Static-only hosting (404/405) falls back to local PIN
+          verified = (input === state.adminPin);
+        }
+      } catch (e) {
+        // Offline / static hosting fallback
+        verified = (input === state.adminPin);
+      }
+
+      if (verified) {
+        state.adminPin = input;
+        safeWriteLS(sKey('admin_pin'), input);
         state.adminUnlocked = true;
         closeAdminPinModal();
-        addAuditLog('ADMIN_LOGIN_SUCCESS', 'Admin authenticated via Security PIN');
+        addAuditLog('ADMIN_LOGIN_SUCCESS', 'Admin authenticated via Server Security PIN');
         enterAdminMode();
         playSfx('success');
         showToast('ចូលផ្ទាំង Admin ដោយជោគជ័យ!', '🔓');
       } else {
         addAuditLog('ADMIN_LOGIN_FAILED', 'Invalid PIN attempt blocked');
         showToast('លេខកូដ PIN មិនត្រឹមត្រូវទេ!', '🚫');
-        document.getElementById('admin-pin-input').value = '';
+        if (inputEl) inputEl.value = '';
       }
     }
 
@@ -4296,7 +4345,7 @@
       state.orders = [];
       saveUserState();
       try {
-        await fetch('/api/orders/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        await fetch('/api/orders/clear', { method: 'POST', headers: getAdminAuthHeaders(), cache: 'no-store', body: '{}' });
       } catch (e) {}
       addAuditLog('ADMIN_ORDERS_CLEARED', 'Cleared all orders from Admin dashboard');
       renderAdminDashboard();
@@ -4312,7 +4361,8 @@
       try {
         await fetch('/api/orders/delete', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
+          cache: 'no-store',
           body: JSON.stringify({ order_id: orderId })
         });
       } catch (e) {}
@@ -4491,7 +4541,7 @@
       renderEditPlanRows();
     }
 
-    function adminSaveEditedProduct() {
+    async function adminSaveEditedProduct() {
       if (editingProductIdx < 0 || !state.products[editingProductIdx]) return;
       const name = document.getElementById('edit-prod-name').value.trim();
       if (!name) {
@@ -4548,7 +4598,7 @@
       p.descEn = document.getElementById('edit-prod-desc-en').value.trim() || p.descEn;
       p.plans = validPlans;
 
-      saveAdminProductsPersist();
+      const pushRes = await pushAdminStoreToServer();
       addAuditLog('PRODUCT_UPDATED', `Edited "${p.name}" ($${validPlans[0].price.toFixed(2)})`);
       closeEditProductModal();
       renderQuickBrandStrip();
@@ -4556,32 +4606,36 @@
       renderProducts();
       renderAdminDashboard();
       playSfx('success');
-      showToast(`បានរក្សាទុកការកែប្រែ "${p.name}"!`, '✅');
+      if (pushRes && pushRes.ok) {
+        showToast(`បានរក្សាទុក & Sync "${p.name}" ទៅ User ទាំងអស់!`, '✅');
+      }
     }
 
-    function adminDeleteEditedProduct() {
+    async function adminDeleteEditedProduct() {
       if (editingProductIdx < 0 || !state.products[editingProductIdx]) return;
       const target = state.products[editingProductIdx];
       state.products.splice(editingProductIdx, 1);
-      saveAdminProductsPersist();
+      const pushRes = await pushAdminStoreToServer();
       addAuditLog('PRODUCT_DELETED', `Deleted product "${target.name}"`);
       closeEditProductModal();
       renderQuickBrandStrip();
       renderAdminProducts();
       renderProducts();
       renderAdminDashboard();
-      showToast(`បានលុប "${target.name}"!`, '🗑️');
+      if (pushRes && pushRes.ok) {
+        showToast(`បានលុប & Sync "${target.name}"!`, '🗑️');
+      }
     }
 
-    function adminToggleStock(idx) {
+    async function adminToggleStock(idx) {
       state.products[idx].inStock = state.products[idx].inStock === false ? true : false;
-      saveAdminProductsPersist();
-      addAuditLog('STOCK_UPDATED', `Toggled stock for ${state.products[idx].name}`);
       renderAdminProducts();
       renderProducts();
+      await pushAdminStoreToServer();
+      addAuditLog('STOCK_UPDATED', `Toggled stock for ${state.products[idx].name}`);
     }
 
-    function adminAddProduct() {
+    async function adminAddProduct() {
       const name = document.getElementById('new-prod-name').value.trim();
       const cat = document.getElementById('new-prod-cat').value;
       const price = parseFloat(document.getElementById('new-prod-price').value);
@@ -4618,7 +4672,7 @@
       };
 
       state.products.unshift(newProd);
-      saveAdminProductsPersist();
+      const pushRes = await pushAdminStoreToServer();
       addAuditLog('PRODUCT_ADDED', `Added product "${name}" at $${price}`);
       document.getElementById('new-prod-name').value = '';
       document.getElementById('new-prod-price').value = '';
@@ -4626,7 +4680,9 @@
       renderAdminProducts();
       renderProducts();
       renderAdminDashboard();
-      showToast('បានបន្ថែមផលិតផលថ្មីទៅហាងជោគជ័យ!', '✨');
+      if (pushRes && pushRes.ok) {
+        showToast('បានបន្ថែម & Sync ផលិតផលថ្មីទៅ User ទាំងអស់ជោគជ័យ!', '✨');
+      }
     }
 
     // =========================================================================
@@ -4743,7 +4799,8 @@
       try {
         const resp = await fetch('/api/config/external-api', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
+          cache: 'no-store',
           body: JSON.stringify({
             url: apiUrl,
             api_key: apiKey,
@@ -4780,6 +4837,7 @@
         };
         if (keyEl) keyEl.value = '';
 
+        await pushAdminStoreToServer();
         updateExternalApiStatusUI();
         updateGlobalProfitUI();
         renderQuickBrandStrip();
@@ -4804,17 +4862,18 @@
       try {
         await fetch('/api/config/external-api', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
+          cache: 'no-store',
           body: JSON.stringify({ reset: true })
         });
       } catch (e) {}
 
       state.products = applyProfitMarkupToProducts(cloneDefaultProducts(), state.globalProfitUsd);
-      saveAdminProductsPersist();
       state.externalSync.enabled = false;
       state.externalSync.count = 0;
       state.externalSync.lastSync = '';
 
+      const pushRes = await pushAdminStoreToServer();
       updateExternalApiStatusUI();
       updateGlobalProfitUI();
       renderQuickBrandStrip();
@@ -4823,7 +4882,9 @@
       renderAdminDashboard();
       addAuditLog('EXT_API_RESET', `Restored local catalog (${state.products.length} products)`);
       playSfx('tap');
-      showToast(`🔄 បានត្រឡប់មកបញ្ជីទំនិញ Local (${state.products.length} មុខ) វិញ!`, '✅');
+      if (pushRes && pushRes.ok) {
+        showToast(`🔄 បានត្រឡប់មកបញ្ជីទំនិញ Local (${state.products.length} មុខ) វិញ!`, '✅');
+      }
     }
 
     // =========================================================================
@@ -4890,11 +4951,11 @@
       renderCartItems();
 
       // Push live to SQLite via /api/store/admin-save + /api/config/profit so all users update immediately
-      await pushAdminStoreToBackend();
+      const pushRes = await pushAdminStoreToServer();
       try {
         await fetch('/api/config/profit', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
           cache: 'no-store',
           body: JSON.stringify({
             global_profit_usd: addUsd,
@@ -4906,10 +4967,12 @@
       addAuditLog('GLOBAL_PROFIT_UPDATED', `Set global fixed profit markup to +$${addUsd.toFixed(2)} across ${state.products.length} products`);
       playSfx('success');
       triggerHaptic('light');
-      if (addUsd > 0) {
-        showToast(`💰 បានបន្ថែមប្រាក់ចំណេញ +$${addUsd.toFixed(2)} លើផលិតផលទាំង ${state.products.length} មុខ!`, '✅');
-      } else {
-        showToast(`↺ បានត្រឡប់តម្លៃផលិតផលទាំងអស់មកតម្លៃដើម (+$0.00) វិញ!`, '✅');
+      if (pushRes && pushRes.ok) {
+        if (addUsd > 0) {
+          showToast(`💰 បានបន្ថែមប្រាក់ចំណេញ +$${addUsd.toFixed(2)} & Sync ទៅ User ទាំងអស់ (${state.products.length} មុខ)!`, '✅');
+        } else {
+          showToast(`↺ បានត្រឡប់តម្លៃផលិតផលទាំងអស់មកតម្លៃដើម (+$0.00) វិញ!`, '✅');
+        }
       }
     }
 
@@ -5004,15 +5067,32 @@
       showToast('🔄 បានកំណត់ទិន្នន័យទាំងអស់ទៅជា Factory Defaults រួចរាល់!', '✅');
     }
 
-    function updateAdminPin() {
+    async function updateAdminPin() {
       const val = document.getElementById('new-admin-pin').value.trim();
       if (val.length < 4) {
         showToast('PIN ត្រូវមានយ៉ាងតិច 4 ខ្ទង់!', '⚠️');
         return;
       }
+      try {
+        const resp = await fetch('/api/config/admin-pin', {
+          method: 'POST',
+          headers: getAdminAuthHeaders(),
+          cache: 'no-store',
+          body: JSON.stringify({ new_pin: val })
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.status === 401) {
+          showToast('🚫 មិនអាចប្តូរ PIN បានទេ: Invalid Admin PIN!', '❌');
+          return;
+        }
+        if (resp.status === 400) {
+          showToast((data && data.error) || 'PIN មិនត្រឹមត្រូវ!', '⚠️');
+          return;
+        }
+      } catch (e) {}
+
       state.adminPin = val;
       safeWriteLS(sKey('admin_pin'), val);
-      pushAdminStoreToBackend({ adminPin: val });
       document.getElementById('new-admin-pin').value = '';
       addAuditLog('PIN_CHANGED', 'Admin updated security PIN');
       showToast('បានផ្លាស់ប្តូរ Admin PIN ដោយជោគជ័យ!', '🔐');
@@ -5081,7 +5161,7 @@
       }
     }
 
-    function saveKhqrConfig() {
+    async function saveKhqrConfig() {
       const rawBase = document.getElementById('cfg-base-khqr') ? document.getElementById('cfg-base-khqr').value.trim() : '';
       const baseKhqr = (rawBase && rawBase.startsWith('000201')) ? rawBase : BASE_ABA_STATIC_KHQR;
       const merchantName = document.getElementById('cfg-merchant-name').value.trim() || 'Tubstore';
@@ -5100,10 +5180,12 @@
         channelHandle: channelHandle || '@RomThanun'
       };
       safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
-      pushAdminStoreToBackend();
       syncSupportLinks();
+      const pushRes = await pushAdminStoreToServer();
       addAuditLog('PAYMENT_CONFIG_SAVED', `KHQR Merchant: ${merchantName}, Support: ${state.walletCfg.supportHandle}`);
-      showToast('បានរក្សាទុក Payment & Support Settings ជោគជ័យ!', '🏦');
+      if (pushRes && pushRes.ok) {
+        showToast('បានរក្សាទុក & Sync Payment & Support Settings ជោគជ័យ!', '🏦');
+      }
     }
 
     function applyQrModeUI() {
@@ -5299,10 +5381,10 @@
       }
       let savedOnServer = false;
       try {
-        const pushRes = await pushAdminStoreToBackend();
+        const pushRes = await pushAdminStoreToServer();
         const resp = await fetch('/api/config/payment', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAdminAuthHeaders(),
           cache: 'no-store',
           body: JSON.stringify({ qr_enabled: next })
         });

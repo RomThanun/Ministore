@@ -10,6 +10,7 @@ Serves d:\\MiniStore on port 8000 and verifies KHQR payments directly via NBC Ba
 """
 
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -60,6 +61,7 @@ CAMBODIA_TZ = timezone(timedelta(hours=7))
 DEFAULT_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 DEFAULT_ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "").strip()
 DEFAULT_BAKONG_TOKEN = os.environ.get("BAKONG_API_TOKEN", "").strip()
+DEFAULT_ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234").strip() or "1234"
 _QR_ENV_RAW = os.environ.get("QR_ENABLED", "").strip().lower()
 if _QR_ENV_RAW in ("0", "false", "off", "no"):
     DEFAULT_QR_ENABLED = "0"
@@ -169,11 +171,21 @@ def init_db() -> None:
             "qr_enabled": DEFAULT_QR_ENABLED,
             "last_cb_update_id": "0",
             "aba_pay_link": DEFAULT_ABA_PAY_LINK,
+            "admin_pin": DEFAULT_ADMIN_PIN,
         }
         for k, v in defaults.items():
             conn.execute(
                 "INSERT OR IGNORE INTO app_config (key, value) VALUES (?, ?)",
                 (k, v),
+            )
+        # Migrate legacy store_admin_pin into admin_pin if previously customized
+        legacy_pin_row = conn.execute(
+            "SELECT value FROM app_config WHERE key = 'store_admin_pin'"
+        ).fetchone()
+        if legacy_pin_row and str(legacy_pin_row["value"] or "").strip():
+            conn.execute(
+                "UPDATE app_config SET value = ? WHERE key = 'admin_pin' AND value = ?",
+                (str(legacy_pin_row["value"]).strip(), DEFAULT_ADMIN_PIN),
             )
         # Seed empty DB config entries from environment when available
         if DEFAULT_BOT_TOKEN:
@@ -1494,6 +1506,62 @@ def _parse_price_number(val: Any) -> Optional[float]:
         return None
 
 
+def get_saved_admin_pin() -> str:
+    """Return the active Admin PIN stored in SQLite app_config."""
+    pin = get_config("admin_pin", "").strip()
+    if pin:
+        return pin
+    legacy = get_config("store_admin_pin", "").strip()
+    return legacy or DEFAULT_ADMIN_PIN
+
+
+def verify_admin_pin_value(candidate: Any) -> bool:
+    """Timing-safe comparison of a candidate Admin PIN against SQLite app_config."""
+    if candidate is None:
+        return False
+    supplied = str(candidate).strip()
+    expected = get_saved_admin_pin()
+    if not supplied or not expected:
+        return False
+    return hmac.compare_digest(supplied, expected)
+
+
+def require_admin_pin(
+    handler: "TubstoreHandler",
+    payload: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Enforce Admin PIN via X-Admin-Pin header or payload['admin_pin'].
+    Returns True if authorized; otherwise sends HTTP 401 and returns False.
+    """
+    header_pin = (handler.headers.get("X-Admin-Pin") or "").strip() if handler.headers else ""
+    body_pin = ""
+    if isinstance(payload, dict) and payload.get("admin_pin") is not None:
+        body_pin = str(payload.get("admin_pin") or "").strip()
+    candidate = header_pin or body_pin
+    if verify_admin_pin_value(candidate):
+        return True
+    handler._send_json(401, {"ok": False, "error": "Invalid Admin PIN"})
+    return False
+
+
+_SENSITIVE_PATH_PATTERNS = (
+    ".env",
+    ".db",
+    ".py",
+    ".git",
+    "export_for_gemini",
+    ".sqlite",
+    "gemini_project_context",
+)
+
+
+def _is_blocked_sensitive_path(raw_path: str) -> bool:
+    """Block direct HTTP access to sensitive repo/config/database/source files."""
+    decoded = urllib.parse.unquote(str(raw_path or "").split("?", 1)[0]).lower()
+    return any(tok in decoded for tok in _SENSITIVE_PATH_PATTERNS)
+
+
 def _get_global_profit_usd() -> float:
     """Read persisted global fixed profit markup (+ $ USD) from SQLite app_config."""
     try:
@@ -2099,16 +2167,20 @@ def handle_save_global_profit(payload: Dict[str, Any]) -> Tuple[int, Dict[str, A
     if "products" in payload and isinstance(payload.get("products"), list):
         prods = payload["products"]
         _apply_profit_to_products_list(prods, profit_usd)
-        set_config("store_products_json", json.dumps(prods, ensure_ascii=False))
+        encoded = json.dumps(prods, ensure_ascii=False)
+        set_config("products_json", encoded)
+        set_config("store_products_json", encoded)
         updated_store = True
     else:
-        raw_store = get_config("store_products_json", "")
+        raw_store = get_config("products_json", "") or get_config("store_products_json", "")
         if raw_store:
             try:
                 store_prods = json.loads(raw_store)
                 if isinstance(store_prods, list) and len(store_prods) > 0:
                     _apply_profit_to_products_list(store_prods, profit_usd)
-                    set_config("store_products_json", json.dumps(store_prods, ensure_ascii=False))
+                    encoded = json.dumps(store_prods, ensure_ascii=False)
+                    set_config("products_json", encoded)
+                    set_config("store_products_json", encoded)
                     updated_store = True
             except Exception:
                 pass
@@ -2131,8 +2203,8 @@ def handle_save_global_profit(payload: Dict[str, Any]) -> Tuple[int, Dict[str, A
 # PERSISTENT STORE DATA & ADMIN SETTINGS (SQLITE app_config)
 # =============================================================================
 def get_store_data_snapshot() -> Dict[str, Any]:
-    """Return persisted Admin store settings & custom product catalog from SQLite app_config."""
-    raw_prods = get_config("store_products_json", "")
+    """Return persisted store settings & custom product catalog (NEVER exposing admin_pin)."""
+    raw_prods = get_config("products_json", "") or get_config("store_products_json", "")
     has_custom_products = False
     products: List[Dict[str, Any]] = []
     if raw_prods:
@@ -2145,7 +2217,7 @@ def get_store_data_snapshot() -> Dict[str, Any]:
             pass
 
     wallet_cfg: Optional[Dict[str, Any]] = None
-    raw_wallet = get_config("store_wallet_cfg_json", "")
+    raw_wallet = get_config("wallet_cfg_json", "") or get_config("store_wallet_cfg_json", "")
     if raw_wallet:
         try:
             parsed_w = json.loads(raw_wallet)
@@ -2155,7 +2227,7 @@ def get_store_data_snapshot() -> Dict[str, Any]:
             pass
 
     khqr_cfg: Optional[Dict[str, Any]] = None
-    raw_khqr = get_config("store_khqr_public_json", "")
+    raw_khqr = get_config("khqr_config_json", "") or get_config("store_khqr_public_json", "")
     if raw_khqr:
         try:
             parsed_k = json.loads(raw_khqr)
@@ -2173,7 +2245,6 @@ def get_store_data_snapshot() -> Dict[str, Any]:
         "version": _get_store_version(),
         "has_custom_products": has_custom_products,
         "products": products,
-        "admin_pin": get_config("store_admin_pin", ""),
         "wallet_cfg": wallet_cfg,
         "khqr_cfg": khqr_cfg,
         "qr_enabled": get_config("qr_enabled", DEFAULT_QR_ENABLED) != "0",
@@ -2194,7 +2265,7 @@ def get_store_data_snapshot() -> Dict[str, Any]:
 
 def get_public_store_snapshot() -> Dict[str, Any]:
     """
-    Live public store snapshot for GET /api/store/public (all users pull from here).
+    Live public store snapshot for GET /api/store/public (all users pull from here, no PIN required).
     Returns products=None if Admin has not yet saved custom products and external sync is off.
     """
     ext_snap = get_external_products_snapshot()
@@ -2202,7 +2273,7 @@ def get_public_store_snapshot() -> Dict[str, Any]:
     if ext_snap["enabled"] and isinstance(ext_snap["products"], list) and len(ext_snap["products"]) > 0:
         products = ext_snap["products"]
     else:
-        raw_prods = get_config("store_products_json", "")
+        raw_prods = get_config("products_json", "") or get_config("store_products_json", "")
         if raw_prods:
             try:
                 parsed = json.loads(raw_prods)
@@ -2212,7 +2283,7 @@ def get_public_store_snapshot() -> Dict[str, Any]:
                 products = None
 
     wallet_cfg: Optional[Dict[str, Any]] = None
-    raw_wallet = get_config("store_wallet_cfg_json", "")
+    raw_wallet = get_config("wallet_cfg_json", "") or get_config("store_wallet_cfg_json", "")
     if raw_wallet:
         try:
             parsed_w = json.loads(raw_wallet)
@@ -2222,7 +2293,7 @@ def get_public_store_snapshot() -> Dict[str, Any]:
             pass
 
     khqr_cfg: Dict[str, Any] = {"qrEnabled": is_qr_enabled()}
-    raw_khqr = get_config("store_khqr_public_json", "")
+    raw_khqr = get_config("khqr_config_json", "") or get_config("store_khqr_public_json", "")
     if raw_khqr:
         try:
             parsed_k = json.loads(raw_khqr)
@@ -2245,18 +2316,23 @@ def get_public_store_snapshot() -> Dict[str, Any]:
 
 def handle_store_admin_save(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """
-    Save global Admin store data (products, globalProfitUsd, khqrConfig, walletCfg) into SQLite
-    app_config and bump store_version so every connected User refreshes automatically.
+    Save global Admin store data (products_json, global_profit_usd, khqr_config_json, wallet_cfg_json)
+    into SQLite app_config, commit immediately, bump store_version, and log [ADMIN SAVE] to terminal.
     """
     if payload.get("reset") is True:
+        prev = _get_store_version()
+        now_ms = int(time.time() * 1000)
+        version = now_ms if now_ms > prev else prev + 1
         with DB_LOCK:
             conn = get_db()
             conn.executemany(
                 "DELETE FROM app_config WHERE key = ?",
                 [
+                    ("products_json",),
                     ("store_products_json",),
-                    ("store_admin_pin",),
+                    ("wallet_cfg_json",),
                     ("store_wallet_cfg_json",),
+                    ("khqr_config_json",),
                     ("store_khqr_public_json",),
                     ("store_updated_at",),
                     ("global_profit_usd",),
@@ -2265,36 +2341,49 @@ def handle_store_admin_save(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any
                     ("ext_last_sync",),
                 ],
             )
+            conn.execute(
+                "INSERT INTO app_config (key, value) VALUES ('qr_enabled', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (DEFAULT_QR_ENABLED,),
+            )
+            conn.execute(
+                "INSERT INTO app_config (key, value) VALUES ('store_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(version),),
+            )
             conn.commit()
-        set_config("qr_enabled", DEFAULT_QR_ENABLED)
-        version = _bump_store_version()
-        log_event(f"[STORE ADMIN RESET] Restored defaults version={version}")
+        print(f"[ADMIN SAVE] version={version} products=0 (factory_reset)", flush=True)
+        log_event(f"[ADMIN SAVE] version={version} products=0 (factory_reset)")
         return 200, {"ok": True, "reset": True, "version": version}
 
     saved_keys: List[str] = []
+    kv_updates: List[Tuple[str, str]] = []
+    delete_keys: List[str] = []
+    products_count = -1
 
     raw_profit = payload.get("globalProfitUsd") if "globalProfitUsd" in payload else payload.get("global_profit_usd")
     if raw_profit is not None:
         try:
             p_usd = round(max(0.0, min(10000.0, float(raw_profit))), 2)
-            set_config("global_profit_usd", f"{p_usd:.2f}")
-            saved_keys.append("globalProfitUsd")
+            kv_updates.append(("global_profit_usd", f"{p_usd:.2f}"))
+            saved_keys.append("global_profit_usd")
         except (ValueError, TypeError):
             return 400, {"ok": False, "error": "Invalid globalProfitUsd"}
 
     if "products" in payload:
         prods = payload.get("products")
         if prods is None:
-            with DB_LOCK:
-                conn = get_db()
-                conn.execute("DELETE FROM app_config WHERE key = 'store_products_json'")
-                conn.commit()
+            delete_keys.extend(["products_json", "store_products_json"])
+            products_count = 0
             saved_keys.append("products_cleared")
         elif isinstance(prods, list):
-            set_config("store_products_json", json.dumps(prods, ensure_ascii=False))
+            encoded_prods = json.dumps(prods, ensure_ascii=False)
+            kv_updates.append(("products_json", encoded_prods))
+            kv_updates.append(("store_products_json", encoded_prods))
             if get_config("ext_api_enabled", "0") == "1":
-                set_config("ext_products_json", json.dumps(prods, ensure_ascii=False))
-            saved_keys.append("products")
+                kv_updates.append(("ext_products_json", encoded_prods))
+            products_count = len(prods)
+            saved_keys.append("products_json")
         else:
             return 400, {"ok": False, "error": "products must be a JSON array or null"}
 
@@ -2305,9 +2394,11 @@ def handle_store_admin_save(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any
             "merchantName": str(raw_khqr.get("merchantName") or "Tubstore").strip(),
             "qrEnabled": bool(raw_khqr.get("qrEnabled", False)),
         }
-        set_config("store_khqr_public_json", json.dumps(clean_k, ensure_ascii=False))
-        set_config("qr_enabled", "1" if clean_k["qrEnabled"] else "0")
-        saved_keys.append("khqrConfig")
+        encoded_k = json.dumps(clean_k, ensure_ascii=False)
+        kv_updates.append(("khqr_config_json", encoded_k))
+        kv_updates.append(("store_khqr_public_json", encoded_k))
+        kv_updates.append(("qr_enabled", "1" if clean_k["qrEnabled"] else "0"))
+        saved_keys.append("khqr_config_json")
 
     raw_wallet = payload.get("walletCfg") if "walletCfg" in payload else payload.get("wallet_cfg")
     if isinstance(raw_wallet, dict):
@@ -2317,22 +2408,43 @@ def handle_store_admin_save(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any
             "supportHandle": str(raw_wallet.get("supportHandle") or "@RomThanun").strip(),
             "channelHandle": str(raw_wallet.get("channelHandle") or "@RomThanun").strip(),
         }
-        set_config("store_wallet_cfg_json", json.dumps(clean_w, ensure_ascii=False))
-        saved_keys.append("walletCfg")
-
-    if "admin_pin" in payload:
-        pin = str(payload.get("admin_pin") or "").strip()
-        if 4 <= len(pin) <= 12:
-            set_config("store_admin_pin", pin)
-            saved_keys.append("admin_pin")
+        encoded_w = json.dumps(clean_w, ensure_ascii=False)
+        kv_updates.append(("wallet_cfg_json", encoded_w))
+        kv_updates.append(("store_wallet_cfg_json", encoded_w))
+        saved_keys.append("wallet_cfg_json")
 
     updated_at = fmt_kh_ts(int(time.time()))
-    set_config("store_updated_at", updated_at)
-    version = _bump_store_version()
-    log_event(f"[STORE ADMIN SAVE] keys={','.join(saved_keys) or 'none'} version={version}")
+    prev = _get_store_version()
+    now_ms = int(time.time() * 1000)
+    version = now_ms if now_ms > prev else prev + 1
+    kv_updates.append(("store_updated_at", updated_at))
+    kv_updates.append(("store_version", str(version)))
+
+    with DB_LOCK:
+        conn = get_db()
+        for dk in delete_keys:
+            conn.execute("DELETE FROM app_config WHERE key = ?", (dk,))
+        for k, v in kv_updates:
+            conn.execute(
+                "INSERT INTO app_config (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, v),
+            )
+        conn.commit()
+
+    if products_count < 0:
+        existing_raw = get_config("products_json", "") or get_config("store_products_json", "")
+        try:
+            products_count = len(json.loads(existing_raw)) if existing_raw else 0
+        except Exception:
+            products_count = 0
+
+    print(f"[ADMIN SAVE] version={version} products={products_count}", flush=True)
+    log_event(f"[ADMIN SAVE] version={version} products={products_count} keys={','.join(saved_keys) or 'none'}")
     return 200, {
         "ok": True,
         "version": version,
+        "products_count": products_count,
         "saved_keys": saved_keys,
         "updated_at": updated_at,
     }
@@ -2428,7 +2540,7 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             self.send_header("Pragma", "no-cache")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Pin")
         super().end_headers()
 
     def do_OPTIONS(self) -> None:
@@ -2451,6 +2563,10 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self) -> None:
+        if _is_blocked_sensitive_path(self.path):
+            self._send_json(403, {"ok": False, "error": "Forbidden"})
+            return
+
         if self.path.startswith("/api/store/public"):
             self._send_json(200, get_public_store_snapshot())
             return
@@ -2608,6 +2724,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/debug/payments"):
+            if not require_admin_pin(self):
+                return
             self._send_json(200, build_debug_snapshot())
             return
 
@@ -2662,7 +2780,31 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "paid": False, "error": str(exc)})
             return
 
+        if path == "/api/admin/verify-pin":
+            header_pin = (self.headers.get("X-Admin-Pin") or "").strip() if self.headers else ""
+            candidate = payload.get("pin") if "pin" in payload else (payload.get("admin_pin") if "admin_pin" in payload else header_pin)
+            if verify_admin_pin_value(candidate):
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(401, {"ok": False, "error": "Invalid Admin PIN"})
+            return
+
+        if path == "/api/config/admin-pin":
+            if not require_admin_pin(self, payload):
+                return
+            new_pin = str(payload.get("new_pin") or payload.get("newPin") or "").strip()
+            if len(new_pin) < 4 or len(new_pin) > 12:
+                self._send_json(400, {"ok": False, "error": "New Admin PIN must be 4-12 characters"})
+                return
+            set_config("admin_pin", new_pin)
+            set_config("store_admin_pin", new_pin)
+            log_event("[ADMIN PIN UPDATED] Admin security PIN updated in SQLite")
+            self._send_json(200, {"ok": True})
+            return
+
         if path == "/api/orders/clear":
+            if not require_admin_pin(self, payload):
+                return
             with DB_LOCK:
                 conn = get_db()
                 cur = conn.execute("DELETE FROM pending_orders")
@@ -2672,6 +2814,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/orders/delete":
+            if not require_admin_pin(self, payload):
+                return
             order_id = str(payload.get("order_id") or "").strip()
             if not order_id:
                 self._send_json(400, {"ok": False, "error": "Missing order_id"})
@@ -2685,6 +2829,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/store/admin-save":
+            if not require_admin_pin(self, payload):
+                return
             try:
                 status, res = handle_store_admin_save(payload)
                 self._send_json(status, res)
@@ -2693,6 +2839,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/config/store-data":
+            if not require_admin_pin(self, payload):
+                return
             try:
                 status, res = handle_save_store_data(payload)
                 self._send_json(status, res)
@@ -2701,6 +2849,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/config/profit":
+            if not require_admin_pin(self, payload):
+                return
             try:
                 status, res = handle_save_global_profit(payload)
                 self._send_json(status, res)
@@ -2709,6 +2859,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/config/external-api":
+            if not require_admin_pin(self, payload):
+                return
             try:
                 status, res = handle_sync_external_api(payload)
                 self._send_json(status, res)
@@ -2717,6 +2869,8 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             return
 
         if path in ("/api/config/telegram", "/api/config/payment"):
+            if not require_admin_pin(self, payload):
+                return
             if payload.get("bot_token"):
                 set_config("bot_token", str(payload["bot_token"]).strip())
             if payload.get("chat_id") is not None:
