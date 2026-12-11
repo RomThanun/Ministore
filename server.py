@@ -1503,6 +1503,23 @@ def _get_global_profit_usd() -> float:
         return 0.0
 
 
+def _get_store_version() -> int:
+    """Return current global store version timestamp (ms) stored in SQLite app_config."""
+    try:
+        return max(0, int(get_config("store_version", "0") or "0"))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _bump_store_version() -> int:
+    """Advance global store_version monotonically to current epoch milliseconds."""
+    prev = _get_store_version()
+    now_ms = int(time.time() * 1000)
+    nxt = now_ms if now_ms > prev else prev + 1
+    set_config("store_version", str(nxt))
+    return nxt
+
+
 def _apply_markup(price: float, markup_pct: float, profit_usd: float = 0.0) -> float:
     """Apply optional percentage profit markup and fixed USD profit to a base price."""
     base = max(0.0, float(price))
@@ -1969,13 +1986,15 @@ def handle_sync_external_api(payload: Dict[str, Any]) -> Tuple[int, Dict[str, An
         set_config("ext_api_enabled", "0")
         set_config("ext_products_json", "[]")
         set_config("ext_last_sync", "")
-        log_event("[EXT API] Reset to local catalog")
+        version = _bump_store_version()
+        log_event(f"[EXT API] Reset to local catalog version={version}")
         return 200, {
             "ok": True,
             "enabled": False,
             "count": 0,
             "products": [],
             "last_sync": "",
+            "version": version,
         }
 
     api_url = str(payload.get("url") or payload.get("ext_api_url") or get_config("ext_api_url", "")).strip()
@@ -2031,7 +2050,8 @@ def handle_sync_external_api(payload: Dict[str, Any]) -> Tuple[int, Dict[str, An
     set_config("ext_products_json", json.dumps(products, ensure_ascii=False))
     set_config("ext_last_sync", last_sync)
     set_config("ext_api_enabled", "1")
-    log_event(f"[EXT API SYNC OK] url={api_url} count={len(products)} markup={markup_pct}% profit_usd=+${profit_usd:.2f}")
+    version = _bump_store_version()
+    log_event(f"[EXT API SYNC OK] url={api_url} count={len(products)} markup={markup_pct}% profit_usd=+${profit_usd:.2f} version={version}")
 
     return 200, {
         "ok": True,
@@ -2044,6 +2064,7 @@ def handle_sync_external_api(payload: Dict[str, Any]) -> Tuple[int, Dict[str, An
         "markup_pct": markup_pct,
         "global_profit_usd": profit_usd,
         "has_api_key": bool(api_key),
+        "version": version,
     }
 
 
@@ -2094,13 +2115,15 @@ def handle_save_global_profit(payload: Dict[str, Any]) -> Tuple[int, Dict[str, A
 
     updated_at = fmt_kh_ts(int(time.time()))
     set_config("store_updated_at", updated_at)
-    log_event(f"[GLOBAL PROFIT SAVED] profit_usd=+${profit_usd:.2f} updated_store={updated_store} updated_ext={updated_ext}")
+    version = _bump_store_version()
+    log_event(f"[GLOBAL PROFIT SAVED] profit_usd=+${profit_usd:.2f} updated_store={updated_store} updated_ext={updated_ext} version={version}")
     return 200, {
         "ok": True,
         "global_profit_usd": profit_usd,
         "updated_store": updated_store,
         "updated_ext": updated_ext,
         "updated_at": updated_at,
+        "version": version,
     }
 
 
@@ -2147,6 +2170,7 @@ def get_store_data_snapshot() -> Dict[str, Any]:
     ext_snap = get_external_products_snapshot()
     return {
         "ok": True,
+        "version": _get_store_version(),
         "has_custom_products": has_custom_products,
         "products": products,
         "admin_pin": get_config("store_admin_pin", ""),
@@ -2165,6 +2189,152 @@ def get_store_data_snapshot() -> Dict[str, Any]:
             "has_api_key": ext_snap["has_api_key"],
         },
         "updated_at": get_config("store_updated_at", ""),
+    }
+
+
+def get_public_store_snapshot() -> Dict[str, Any]:
+    """
+    Live public store snapshot for GET /api/store/public (all users pull from here).
+    Returns products=None if Admin has not yet saved custom products and external sync is off.
+    """
+    ext_snap = get_external_products_snapshot()
+    products: Optional[List[Dict[str, Any]]] = None
+    if ext_snap["enabled"] and isinstance(ext_snap["products"], list) and len(ext_snap["products"]) > 0:
+        products = ext_snap["products"]
+    else:
+        raw_prods = get_config("store_products_json", "")
+        if raw_prods:
+            try:
+                parsed = json.loads(raw_prods)
+                if isinstance(parsed, list):
+                    products = parsed
+            except Exception:
+                products = None
+
+    wallet_cfg: Optional[Dict[str, Any]] = None
+    raw_wallet = get_config("store_wallet_cfg_json", "")
+    if raw_wallet:
+        try:
+            parsed_w = json.loads(raw_wallet)
+            if isinstance(parsed_w, dict):
+                wallet_cfg = parsed_w
+        except Exception:
+            pass
+
+    khqr_cfg: Dict[str, Any] = {"qrEnabled": is_qr_enabled()}
+    raw_khqr = get_config("store_khqr_public_json", "")
+    if raw_khqr:
+        try:
+            parsed_k = json.loads(raw_khqr)
+            if isinstance(parsed_k, dict):
+                khqr_cfg = {**parsed_k, "qrEnabled": is_qr_enabled()}
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "version": _get_store_version(),
+        "products": products,
+        "globalProfitUsd": _get_global_profit_usd(),
+        "khqrConfig": khqr_cfg,
+        "walletCfg": wallet_cfg,
+        "externalSyncEnabled": bool(ext_snap["enabled"]),
+        "updatedAt": get_config("store_updated_at", ""),
+    }
+
+
+def handle_store_admin_save(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """
+    Save global Admin store data (products, globalProfitUsd, khqrConfig, walletCfg) into SQLite
+    app_config and bump store_version so every connected User refreshes automatically.
+    """
+    if payload.get("reset") is True:
+        with DB_LOCK:
+            conn = get_db()
+            conn.executemany(
+                "DELETE FROM app_config WHERE key = ?",
+                [
+                    ("store_products_json",),
+                    ("store_admin_pin",),
+                    ("store_wallet_cfg_json",),
+                    ("store_khqr_public_json",),
+                    ("store_updated_at",),
+                    ("global_profit_usd",),
+                    ("ext_api_enabled",),
+                    ("ext_products_json",),
+                    ("ext_last_sync",),
+                ],
+            )
+            conn.commit()
+        set_config("qr_enabled", DEFAULT_QR_ENABLED)
+        version = _bump_store_version()
+        log_event(f"[STORE ADMIN RESET] Restored defaults version={version}")
+        return 200, {"ok": True, "reset": True, "version": version}
+
+    saved_keys: List[str] = []
+
+    raw_profit = payload.get("globalProfitUsd") if "globalProfitUsd" in payload else payload.get("global_profit_usd")
+    if raw_profit is not None:
+        try:
+            p_usd = round(max(0.0, min(10000.0, float(raw_profit))), 2)
+            set_config("global_profit_usd", f"{p_usd:.2f}")
+            saved_keys.append("globalProfitUsd")
+        except (ValueError, TypeError):
+            return 400, {"ok": False, "error": "Invalid globalProfitUsd"}
+
+    if "products" in payload:
+        prods = payload.get("products")
+        if prods is None:
+            with DB_LOCK:
+                conn = get_db()
+                conn.execute("DELETE FROM app_config WHERE key = 'store_products_json'")
+                conn.commit()
+            saved_keys.append("products_cleared")
+        elif isinstance(prods, list):
+            set_config("store_products_json", json.dumps(prods, ensure_ascii=False))
+            if get_config("ext_api_enabled", "0") == "1":
+                set_config("ext_products_json", json.dumps(prods, ensure_ascii=False))
+            saved_keys.append("products")
+        else:
+            return 400, {"ok": False, "error": "products must be a JSON array or null"}
+
+    raw_khqr = payload.get("khqrConfig") if "khqrConfig" in payload else payload.get("khqr_cfg")
+    if isinstance(raw_khqr, dict):
+        clean_k = {
+            "baseKhqr": str(raw_khqr.get("baseKhqr") or "").strip(),
+            "merchantName": str(raw_khqr.get("merchantName") or "Tubstore").strip(),
+            "qrEnabled": bool(raw_khqr.get("qrEnabled", False)),
+        }
+        set_config("store_khqr_public_json", json.dumps(clean_k, ensure_ascii=False))
+        set_config("qr_enabled", "1" if clean_k["qrEnabled"] else "0")
+        saved_keys.append("khqrConfig")
+
+    raw_wallet = payload.get("walletCfg") if "walletCfg" in payload else payload.get("wallet_cfg")
+    if isinstance(raw_wallet, dict):
+        clean_w = {
+            "binanceId": str(raw_wallet.get("binanceId") or "").strip(),
+            "usdtAddress": str(raw_wallet.get("usdtAddress") or "").strip(),
+            "supportHandle": str(raw_wallet.get("supportHandle") or "@RomThanun").strip(),
+            "channelHandle": str(raw_wallet.get("channelHandle") or "@RomThanun").strip(),
+        }
+        set_config("store_wallet_cfg_json", json.dumps(clean_w, ensure_ascii=False))
+        saved_keys.append("walletCfg")
+
+    if "admin_pin" in payload:
+        pin = str(payload.get("admin_pin") or "").strip()
+        if 4 <= len(pin) <= 12:
+            set_config("store_admin_pin", pin)
+            saved_keys.append("admin_pin")
+
+    updated_at = fmt_kh_ts(int(time.time()))
+    set_config("store_updated_at", updated_at)
+    version = _bump_store_version()
+    log_event(f"[STORE ADMIN SAVE] keys={','.join(saved_keys) or 'none'} version={version}")
+    return 200, {
+        "ok": True,
+        "version": version,
+        "saved_keys": saved_keys,
+        "updated_at": updated_at,
     }
 
 
@@ -2189,8 +2359,9 @@ def handle_save_store_data(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
             )
             conn.commit()
         set_config("qr_enabled", DEFAULT_QR_ENABLED)
-        log_event("[STORE DATA RESET] Restored factory defaults in SQLite app_config")
-        return 200, {"ok": True, "reset": True}
+        version = _bump_store_version()
+        log_event(f"[STORE DATA RESET] Restored factory defaults in SQLite app_config version={version}")
+        return 200, {"ok": True, "reset": True, "version": version}
 
     saved_keys: List[str] = []
 
@@ -2240,8 +2411,9 @@ def handle_save_store_data(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]
 
     updated_at = fmt_kh_ts(int(time.time()))
     set_config("store_updated_at", updated_at)
-    log_event(f"[STORE DATA SAVED] keys={','.join(saved_keys) or 'none'}")
-    return 200, {"ok": True, "saved_keys": saved_keys, "updated_at": updated_at}
+    version = _bump_store_version()
+    log_event(f"[STORE DATA SAVED] keys={','.join(saved_keys) or 'none'} version={version}")
+    return 200, {"ok": True, "saved_keys": saved_keys, "updated_at": updated_at, "version": version}
 
 
 class TubstoreHandler(SimpleHTTPRequestHandler):
@@ -2254,7 +2426,14 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
         if self.path.startswith("/api/"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Pragma", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
         super().end_headers()
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.end_headers()
 
     def _send_json(self, status: int, body: Dict[str, Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -2272,6 +2451,10 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self) -> None:
+        if self.path.startswith("/api/store/public"):
+            self._send_json(200, get_public_store_snapshot())
+            return
+
         if self.path.startswith("/api/config/public"):
             self._send_json(
                 200,
@@ -2501,6 +2684,14 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {"ok": True, "deleted": cur.rowcount})
             return
 
+        if path == "/api/store/admin-save":
+            try:
+                status, res = handle_store_admin_save(payload)
+                self._send_json(status, res)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
         if path == "/api/config/store-data":
             try:
                 status, res = handle_save_store_data(payload)
@@ -2536,8 +2727,9 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
             if "qr_enabled" in payload:
                 enabled = bool(payload.get("qr_enabled"))
                 set_config("qr_enabled", "1" if enabled else "0")
+                _bump_store_version()
                 log_event(f"[KHQR STATUS] qr_enabled={enabled}")
-            self._send_json(200, {"ok": True, "qr_enabled": get_config("qr_enabled", DEFAULT_QR_ENABLED) != "0"})
+            self._send_json(200, {"ok": True, "qr_enabled": get_config("qr_enabled", DEFAULT_QR_ENABLED) != "0", "version": _get_store_version()})
             return
 
         self._send_json(404, {"ok": False, "error": "Not found"})

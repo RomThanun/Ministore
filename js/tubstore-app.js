@@ -555,6 +555,7 @@
       walletBalance: loadSavedNumber('wallet_balance', 'nexus_wallet_balance', 0, true),
       deposits: safeReadJSON(uKey('deposits'), 'nexus_deposits', []),
       globalProfitUsd: loadGlobalProfitUsd(),
+      storeVersion: parseInt(safeReadRaw(sKey('store_version'), null) || '0', 10) || 0,
       products: loadSavedProducts(),
       cart: safeReadJSON(uKey('cart'), 'nexus_cart', []),
       orders: safeReadJSON(uKey('orders'), 'nexus_orders', []),
@@ -737,24 +738,215 @@
       } catch (e) {}
     }
 
-    async function saveStoreConfigToBackend(patch) {
+    let adminSaveInFlight = false;
+    let liveStoreSyncTimer = null;
+    let lastLiveSyncFocusAt = 0;
+
+    async function pushAdminStoreToBackend(options = {}) {
+      const payload = options.reset
+        ? { reset: true }
+        : {
+            products: state.products || [],
+            globalProfitUsd: Number(state.globalProfitUsd || 0),
+            khqrConfig: state.khqrConfig,
+            walletCfg: state.walletCfg,
+            ...(options.adminPin ? { admin_pin: options.adminPin } : {})
+          };
+
+      adminSaveInFlight = true;
       try {
-        await fetch('/api/config/store-data', {
+        const resp = await fetch('/api/store/admin-save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.ok) {
+          if (data.version) {
+            state.storeVersion = Number(data.version);
+            safeWriteLS(sKey('store_version'), String(state.storeVersion));
+          }
+          return { ok: true, version: state.storeVersion };
+        }
+        return { ok: false, error: (data && data.error) || `HTTP ${resp.status}` };
+      } catch (e) {
+        return { ok: false, error: 'backend_unreachable' };
+      } finally {
+        adminSaveInFlight = false;
+      }
+    }
+
+    async function saveStoreConfigToBackend(patch) {
+      try {
+        const resp = await fetch('/api/config/store-data', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
           body: JSON.stringify(patch)
         });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.version) {
+          state.storeVersion = Number(data.version);
+          safeWriteLS(sKey('store_version'), String(state.storeVersion));
+        }
       } catch (e) {}
     }
 
     function saveAdminProductsPersist() {
       safeWriteLS(sKey('products'), JSON.stringify(state.products || []));
-      saveStoreConfigToBackend({ products: state.products || [] });
+      safeWriteLS(sKey('global_profit_usd'), Number(state.globalProfitUsd || 0).toFixed(2));
+      pushAdminStoreToBackend();
+    }
+
+    function reconcileCartWithLatestProducts() {
+      if (!Array.isArray(state.cart) || state.cart.length === 0) return false;
+      let changed = false;
+      state.cart.forEach(item => {
+        const prod = state.products.find(p => p.id === item.productId);
+        if (!prod || !Array.isArray(prod.plans)) return;
+        const plan = prod.plans.find(pl => pl.id === item.planId) || prod.plans[0];
+        if (!plan) return;
+        const nextPrice = Number(plan.price);
+        if (Number.isFinite(nextPrice) && Math.abs(Number(item.price) - nextPrice) > 0.001) {
+          item.price = nextPrice;
+          changed = true;
+        }
+        if (prod.name && item.productName !== prod.name) {
+          item.productName = prod.name;
+          changed = true;
+        }
+      });
+      if (changed) {
+        saveUserState(false);
+      }
+      return changed;
+    }
+
+    async function syncPublicStoreFromBackend(isBackgroundPoll = false) {
+      if (adminSaveInFlight || qrToggleInFlight) return false;
+      if (isBackgroundPoll && typeof editingProductIdx !== 'undefined' && editingProductIdx >= 0) {
+        return false;
+      }
+      try {
+        const resp = await fetch(`/api/store/public?t=${Date.now()}`, { cache: 'no-store' });
+        if (!resp.ok) return false;
+        const data = await resp.json().catch(() => null);
+        if (!data || !data.ok) return false;
+
+        const prevVer = Number(state.storeVersion || 0);
+        const serverVer = Number(data.version || 0);
+
+        if (isBackgroundPoll && serverVer === prevVer) {
+          return false;
+        }
+
+        // Apply Global Profit USD
+        if (typeof data.globalProfitUsd === 'number' && Number.isFinite(data.globalProfitUsd) && data.globalProfitUsd >= 0) {
+          state.globalProfitUsd = Number(data.globalProfitUsd.toFixed(2));
+          safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
+        }
+
+        // Apply Global Products (null means Admin hasn't saved custom catalog yet -> keep defaults with active profit)
+        if (Array.isArray(data.products)) {
+          state.products = applyProfitMarkupToProducts(data.products, state.globalProfitUsd);
+          safeWriteLS(sKey('products'), JSON.stringify(state.products));
+        } else if (data.products === null && isBackgroundPoll && serverVer > prevVer) {
+          // Admin executed Factory Reset on server
+          state.products = applyProfitMarkupToProducts(cloneDefaultProducts(), state.globalProfitUsd);
+          safeWriteLS(sKey('products'), JSON.stringify(state.products));
+        } else if (data.products === null) {
+          applyProfitMarkupToProducts(state.products, state.globalProfitUsd);
+        }
+
+        // Apply Global KHQR & QR Toggle config
+        if (data.khqrConfig && typeof data.khqrConfig === 'object' && !qrToggleInFlight) {
+          const mergedKhqr = { ...state.khqrConfig, ...data.khqrConfig };
+          if (!mergedKhqr.baseKhqr || !String(mergedKhqr.baseKhqr).startsWith('000201')) {
+            mergedKhqr.baseKhqr = state.khqrConfig.baseKhqr || BASE_ABA_STATIC_KHQR;
+          }
+          if (!mergedKhqr.merchantName) {
+            mergedKhqr.merchantName = state.khqrConfig.merchantName || 'Tubstore';
+          }
+          state.khqrConfig = mergedKhqr;
+          safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
+          const khqrInp = document.getElementById('cfg-base-khqr');
+          if (khqrInp && document.activeElement !== khqrInp) khqrInp.value = state.khqrConfig.baseKhqr;
+          const merchInp = document.getElementById('cfg-merchant-name');
+          if (merchInp && document.activeElement !== merchInp) merchInp.value = state.khqrConfig.merchantName;
+        }
+
+        // Apply Global Support / Wallet handles
+        if (data.walletCfg && typeof data.walletCfg === 'object') {
+          state.walletCfg = { ...state.walletCfg, ...data.walletCfg };
+          safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
+          const bInp = document.getElementById('cfg-binance-id');
+          if (bInp && document.activeElement !== bInp) bInp.value = state.walletCfg.binanceId || '';
+          const uInp = document.getElementById('cfg-usdt-address');
+          if (uInp && document.activeElement !== uInp) uInp.value = state.walletCfg.usdtAddress || '';
+          const sInp = document.getElementById('cfg-support-handle');
+          if (sInp && document.activeElement !== sInp) sInp.value = state.walletCfg.supportHandle || '@RomThanun';
+          const cInp = document.getElementById('cfg-channel-handle');
+          if (cInp && document.activeElement !== cInp) cInp.value = state.walletCfg.channelHandle || '@RomThanun';
+          syncSupportLinks();
+        }
+
+        if (serverVer > 0) {
+          state.storeVersion = serverVer;
+          safeWriteLS(sKey('store_version'), String(serverVer));
+        }
+
+        reconcileCartWithLatestProducts();
+        updateAdminQrToggleUI();
+        updateGlobalProfitUI();
+        renderQuickBrandStrip();
+        renderProducts();
+        renderAdminProducts();
+        renderAdminDashboard();
+        updateCartBadges();
+        renderCartItems();
+        if (typeof activeProduct !== 'undefined' && activeProduct) {
+          const refreshed = state.products.find(p => p.id === activeProduct.id);
+          if (refreshed) {
+            activeProduct = refreshed;
+            renderProductModalContent();
+          }
+        }
+
+        if (isBackgroundPoll && prevVer > 0 && serverVer > prevVer && state.role !== 'admin') {
+          showToast(
+            state.lang === 'km'
+              ? '✨ ហាងទើបត្រូវបានអាប់ដេតតម្លៃ និងស្តុកថ្មី!'
+              : '✨ Store prices & stock just updated!',
+            '🔄'
+          );
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function startLiveStoreSync() {
+      if (liveStoreSyncTimer) clearInterval(liveStoreSyncTimer);
+      liveStoreSyncTimer = setInterval(() => {
+        if (!document.hidden) {
+          syncPublicStoreFromBackend(true);
+        }
+      }, 10000);
+
+      window.addEventListener('focus', () => {
+        const now = Date.now();
+        if (now - lastLiveSyncFocusAt >= 3000) {
+          lastLiveSyncFocusAt = now;
+          syncPublicStoreFromBackend(true);
+        }
+      });
     }
 
     async function loadStoreDataFromBackend() {
       try {
-        const resp = await fetch('/api/config/store-data', { cache: 'no-store' });
+        const resp = await fetch(`/api/config/store-data?t=${Date.now()}`, { cache: 'no-store' });
         if (!resp.ok) return;
         const data = await resp.json();
         if (!data || !data.ok) return;
@@ -764,46 +956,22 @@
           safeWriteLS(sKey('admin_pin'), state.adminPin);
         }
 
-        if (data.wallet_cfg && typeof data.wallet_cfg === 'object') {
-          state.walletCfg = { ...state.walletCfg, ...data.wallet_cfg };
-          safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
-          if (document.getElementById('cfg-binance-id')) document.getElementById('cfg-binance-id').value = state.walletCfg.binanceId || '';
-          if (document.getElementById('cfg-usdt-address')) document.getElementById('cfg-usdt-address').value = state.walletCfg.usdtAddress || '';
-          if (document.getElementById('cfg-support-handle')) document.getElementById('cfg-support-handle').value = state.walletCfg.supportHandle || '@RomThanun';
-          if (document.getElementById('cfg-channel-handle')) document.getElementById('cfg-channel-handle').value = state.walletCfg.channelHandle || '@RomThanun';
-          syncSupportLinks();
+        if (data.external_sync && typeof data.external_sync === 'object') {
+          if (data.version) {
+          state.storeVersion = Number(data.version);
+          safeWriteLS(sKey('store_version'), String(state.storeVersion));
         }
-
-        if (data.khqr_cfg && typeof data.khqr_cfg === 'object') {
-          if (!qrToggleInFlight) {
-            state.khqrConfig = { ...state.khqrConfig, ...data.khqr_cfg };
-            safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
-            if (document.getElementById('cfg-base-khqr')) document.getElementById('cfg-base-khqr').value = state.khqrConfig.baseKhqr || BASE_ABA_STATIC_KHQR;
-            if (document.getElementById('cfg-merchant-name')) document.getElementById('cfg-merchant-name').value = state.khqrConfig.merchantName || 'Tubstore';
-            updateAdminQrToggleUI();
-      updateGlobalProfitUI();
-          }
+        state.externalSync = {
+            enabled: Boolean(data.external_sync.enabled),
+            url: String(data.external_sync.url || ''),
+            authType: String(data.external_sync.auth_type || 'bearer'),
+            markupPct: Number(data.external_sync.markup_pct || 0),
+            count: Number(data.external_sync.count || 0),
+            lastSync: String(data.external_sync.last_sync || ''),
+            hasApiKey: Boolean(data.external_sync.has_api_key)
+          };
+          updateExternalApiStatusUI();
         }
-
-        if (typeof data.global_profit_usd === 'number' && Number.isFinite(data.global_profit_usd) && data.global_profit_usd >= 0) {
-          state.globalProfitUsd = Number(data.global_profit_usd.toFixed(2));
-          safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
-        }
-
-        if (data.has_custom_products && Array.isArray(data.products) && !(state.externalSync && state.externalSync.enabled)) {
-          state.products = applyProfitMarkupToProducts(data.products, state.globalProfitUsd);
-          safeWriteLS(sKey('products'), JSON.stringify(state.products));
-          renderQuickBrandStrip();
-          renderProducts();
-          renderAdminProducts();
-          renderAdminDashboard();
-        } else if (typeof data.global_profit_usd === 'number') {
-          applyProfitMarkupToProducts(state.products, state.globalProfitUsd);
-          safeWriteLS(sKey('products'), JSON.stringify(state.products));
-          renderProducts();
-          renderAdminProducts();
-        }
-        updateGlobalProfitUI();
       } catch (e) {}
     }
 
@@ -1865,15 +2033,19 @@
       }
       syncBackendTelegramConfig();
       syncPublicPaymentConfig();
-      loadStoreDataFromBackend().finally(() => {
-        loadExternalProductsOnStartup();
-      });
+      syncPublicStoreFromBackend(false);
+      loadStoreDataFromBackend();
+      startLiveStoreSync();
       hydrateFromTelegramCloudStorage();
 
-      // Safety-net persistence when user closes or switches away from Mini App
+      // Safety-net persistence when user closes/hides Mini App + instant live sync when returning
       window.addEventListener('beforeunload', () => saveUserState(false));
       document.addEventListener('visibilitychange', () => {
-        if (document.hidden) saveUserState(true);
+        if (document.hidden) {
+          saveUserState(true);
+        } else {
+          syncPublicStoreFromBackend(true);
+        }
       });
       if (document.getElementById('cfg-base-khqr')) document.getElementById('cfg-base-khqr').value = state.khqrConfig.baseKhqr || BASE_ABA_STATIC_KHQR;
       if (document.getElementById('cfg-merchant-name')) document.getElementById('cfg-merchant-name').value = state.khqrConfig.merchantName || 'Tubstore';
@@ -4516,6 +4688,10 @@
           safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
         }
 
+        if (data.version) {
+          state.storeVersion = Number(data.version);
+          safeWriteLS(sKey('store_version'), String(state.storeVersion));
+        }
         state.externalSync = {
           enabled: Boolean(data.enabled),
           url: String(data.url || ''),
@@ -4588,6 +4764,10 @@
         if (typeof data.global_profit_usd === 'number' && Number.isFinite(data.global_profit_usd) && data.global_profit_usd >= 0) {
           state.globalProfitUsd = Number(data.global_profit_usd.toFixed(2));
           safeWriteLS(sKey('global_profit_usd'), state.globalProfitUsd.toFixed(2));
+        }
+        if (data.version) {
+          state.storeVersion = Number(data.version);
+          safeWriteLS(sKey('store_version'), String(state.storeVersion));
         }
         state.externalSync = {
           enabled: true,
@@ -4709,11 +4889,13 @@
       }
       renderCartItems();
 
-      // Persist to SQLite app_config (gracefully ignored on static-only hosting)
+      // Push live to SQLite via /api/store/admin-save + /api/config/profit so all users update immediately
+      await pushAdminStoreToBackend();
       try {
         await fetch('/api/config/profit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
           body: JSON.stringify({
             global_profit_usd: addUsd,
             products: state.products
@@ -4746,13 +4928,7 @@
       );
       if (!ok) return;
 
-      try {
-        await fetch('/api/config/store-data', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reset: true })
-        });
-      } catch (e) {}
+      await pushAdminStoreToBackend({ reset: true });
 
       // Clear namespaced user & store keys + legacy keys
       try {
@@ -4836,7 +5012,7 @@
       }
       state.adminPin = val;
       safeWriteLS(sKey('admin_pin'), val);
-      saveStoreConfigToBackend({ admin_pin: val });
+      pushAdminStoreToBackend({ adminPin: val });
       document.getElementById('new-admin-pin').value = '';
       addAuditLog('PIN_CHANGED', 'Admin updated security PIN');
       showToast('បានផ្លាស់ប្តូរ Admin PIN ដោយជោគជ័យ!', '🔐');
@@ -4924,7 +5100,7 @@
         channelHandle: channelHandle || '@RomThanun'
       };
       safeWriteLS(sKey('wallet_cfg'), JSON.stringify(state.walletCfg));
-      saveStoreConfigToBackend({ khqr_cfg: state.khqrConfig, wallet_cfg: state.walletCfg });
+      pushAdminStoreToBackend();
       syncSupportLinks();
       addAuditLog('PAYMENT_CONFIG_SAVED', `KHQR Merchant: ${merchantName}, Support: ${state.walletCfg.supportHandle}`);
       showToast('បានរក្សាទុក Payment & Support Settings ជោគជ័យ!', '🏦');
@@ -5116,22 +5292,26 @@
       qrToggleInFlight = true;
       state.khqrConfig.qrEnabled = next;
       safeWriteLS(sKey('khqr_cfg'), JSON.stringify(state.khqrConfig));
-      saveStoreConfigToBackend({ khqr_cfg: state.khqrConfig });
       updateAdminQrToggleUI();
-      updateGlobalProfitUI();
       renderCartItems();
       if (typeof activeProduct !== 'undefined' && activeProduct) {
         renderProductModalContent();
       }
       let savedOnServer = false;
       try {
+        const pushRes = await pushAdminStoreToBackend();
         const resp = await fetch('/api/config/payment', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
           body: JSON.stringify({ qr_enabled: next })
         });
-        const data = await resp.json();
-        savedOnServer = Boolean(resp.ok && data && data.ok);
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.version) {
+          state.storeVersion = Number(data.version);
+          safeWriteLS(sKey('store_version'), String(state.storeVersion));
+        }
+        savedOnServer = Boolean((pushRes && pushRes.ok) || (resp.ok && data && data.ok));
       } catch (e) {} finally {
         qrToggleInFlight = false;
       }
