@@ -73,7 +73,10 @@ else:
 DEFAULT_ABA_PAY_LINK = os.environ.get(
     "ABA_PAY_LINK", "https://link.payway.com.kh/ABAPAYDy588735V"
 ).strip()
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL", "").strip()
+    or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+).rstrip("/")
 
 DB_LOCK = threading.Lock()
 _CONN: Optional[sqlite3.Connection] = None
@@ -2546,6 +2549,18 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.end_headers()
+
+    def do_HEAD(self) -> None:
+        if _is_blocked_sensitive_path(self.path):
+            self.send_response(403)
+            self.end_headers()
+            return
+        if self.path.startswith("/api/health") or self.path.startswith("/api/store/public"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            return
+        super().do_HEAD()
 
     def _send_json(self, status: int, body: Dict[str, Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
