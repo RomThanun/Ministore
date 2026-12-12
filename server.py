@@ -77,6 +77,7 @@ PUBLIC_BASE_URL = (
     os.environ.get("PUBLIC_BASE_URL", "").strip()
     or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 ).rstrip("/")
+ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*").strip() or "*"
 
 DB_LOCK = threading.Lock()
 _CONN: Optional[sqlite3.Connection] = None
@@ -1556,6 +1557,9 @@ _SENSITIVE_PATH_PATTERNS = (
     "export_for_gemini",
     ".sqlite",
     "gemini_project_context",
+    "/deploy/",
+    ".service",
+    ".sh",
 )
 
 
@@ -2537,17 +2541,35 @@ class TubstoreHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=BASE_DIR, **kwargs)
 
+    def _resolve_cors_origin(self) -> str:
+        """Resolve Access-Control-Allow-Origin from ALLOWED_ORIGIN env var (* or comma-separated origins)."""
+        cfg = (ALLOWED_ORIGIN or "*").strip()
+        if cfg == "*":
+            return "*"
+        allowed_list = [o.strip().rstrip("/") for o in cfg.split(",") if o.strip()]
+        if not allowed_list:
+            return "*"
+        req_origin = (self.headers.get("Origin") or "").strip().rstrip("/") if self.headers else ""
+        if req_origin and req_origin in allowed_list:
+            return req_origin
+        return allowed_list[0]
+
     def end_headers(self) -> None:
         if self.path.startswith("/api/"):
+            cors_origin = self._resolve_cors_origin()
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Pragma", "no-cache")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Admin-Pin")
+            self.send_header("Access-Control-Max-Age", "86400")
+            if cors_origin != "*":
+                self.send_header("Vary", "Origin")
         super().end_headers()
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_HEAD(self) -> None:

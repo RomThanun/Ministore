@@ -1,0 +1,27 @@
+[Unit]
+Description=Tubstore (MiniStore) Telegram Mini App & Python Backend Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ministore
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/ministore/.env
+ExecStart=/opt/ministore/.venv/bin/python /opt/ministore/server.py
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tubstore
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,10 @@
-// =========================================================================
+    // Configurable Backend API Base URL (empty '' = same-origin VPS; set window.TUBSTORE_API_BASE for split Cloudflare Pages + VPS API)
+    const API_BASE = String(window.TUBSTORE_API_BASE || '').trim().replace(/\/+$/, '');
+    function apiUrl(path) {
+      return `${API_BASE}${path}`;
+    }
+
+    // =========================================================================
     // 1. SECURITY HELPERS (XSS SANITIZATION & HASH SIGNATURE)
     // =========================================================================
     function escapeHtml(str) {
@@ -465,7 +471,7 @@
     async function syncBackendTelegramConfig() {
       if (!state || !state.adminUnlocked) return;
       try {
-        const resp = await fetch('/api/config/telegram', {
+        const resp = await fetch(apiUrl('/api/config/telegram'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -499,7 +505,7 @@
 
     async function syncPublicPaymentConfig() {
       try {
-        const resp = await fetch('/api/config/public', { cache: 'no-store' });
+        const resp = await fetch(apiUrl('/api/config/public'), { cache: 'no-store' });
         const data = await resp.json();
         if (resp.ok && data && typeof data.qr_enabled === 'boolean') {
           if (qrToggleInFlight) return;
@@ -766,7 +772,7 @@
 
       adminSaveInFlight = true;
       try {
-        const resp = await fetch('/api/store/admin-save', {
+        const resp = await fetch(apiUrl('/api/store/admin-save'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -804,7 +810,7 @@
 
     async function saveStoreConfigToBackend(patch) {
       try {
-        const resp = await fetch('/api/config/store-data', {
+        const resp = await fetch(apiUrl('/api/config/store-data'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -854,7 +860,7 @@
         return false;
       }
       try {
-        const resp = await fetch(`/api/store/public?t=${Date.now()}`, { cache: 'no-store' });
+        const resp = await fetch(apiUrl(`/api/store/public?t=${Date.now()}`), { cache: 'no-store' });
         if (!resp.ok) return false;
         const data = await resp.json().catch(() => null);
         if (!data || !data.ok) return false;
@@ -972,7 +978,7 @@
 
     async function loadStoreDataFromBackend() {
       try {
-        const resp = await fetch(`/api/config/store-data?t=${Date.now()}`, { cache: 'no-store' });
+        const resp = await fetch(apiUrl(`/api/config/store-data?t=${Date.now()}`), { cache: 'no-store' });
         if (!resp.ok) return;
         const data = await resp.json();
         if (!data || !data.ok) return;
@@ -2264,7 +2270,7 @@
 
       let verified = false;
       try {
-        const resp = await fetch('/api/admin/verify-pin', {
+        const resp = await fetch(apiUrl('/api/admin/verify-pin'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -4069,7 +4075,7 @@
           return;
         }
         try {
-          const resp = await fetch(`/api/orders/status?order_id=${encodeURIComponent(orderId)}`);
+          const resp = await fetch(apiUrl(`/api/orders/status?order_id=${encodeURIComponent(orderId)}`));
           const data = await resp.json();
           if (!resp.ok || !data || !data.ok) return;
           if (data.status === 'PAID') {
@@ -4345,7 +4351,7 @@
       state.orders = [];
       saveUserState();
       try {
-        await fetch('/api/orders/clear', { method: 'POST', headers: getAdminAuthHeaders(), cache: 'no-store', body: '{}' });
+        await fetch(apiUrl('/api/orders/clear'), { method: 'POST', headers: getAdminAuthHeaders(), cache: 'no-store', body: '{}' });
       } catch (e) {}
       addAuditLog('ADMIN_ORDERS_CLEARED', 'Cleared all orders from Admin dashboard');
       renderAdminDashboard();
@@ -4359,7 +4365,7 @@
       state.orders = state.orders.filter(o => o.orderId !== orderId);
       saveUserState();
       try {
-        await fetch('/api/orders/delete', {
+        await fetch(apiUrl('/api/orders/delete'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -4734,7 +4740,7 @@
 
     async function loadExternalProductsOnStartup() {
       try {
-        const resp = await fetch('/api/products/external', { cache: 'no-store' });
+        const resp = await fetch(apiUrl('/api/products/external'), { cache: 'no-store' });
         if (!resp.ok) return;
         const data = await resp.json();
         if (!data || !data.ok) return;
@@ -4797,7 +4803,7 @@
       }
 
       try {
-        const resp = await fetch('/api/config/external-api', {
+        const resp = await fetch(apiUrl('/api/config/external-api'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -4860,7 +4866,7 @@
 
     async function resetToLocalProducts() {
       try {
-        await fetch('/api/config/external-api', {
+        await fetch(apiUrl('/api/config/external-api'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -4953,7 +4959,7 @@
       // Push live to SQLite via /api/store/admin-save + /api/config/profit so all users update immediately
       const pushRes = await pushAdminStoreToServer();
       try {
-        await fetch('/api/config/profit', {
+        await fetch(apiUrl('/api/config/profit'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -5074,7 +5080,7 @@
         return;
       }
       try {
-        const resp = await fetch('/api/config/admin-pin', {
+        const resp = await fetch(apiUrl('/api/config/admin-pin'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -5382,7 +5388,7 @@
       let savedOnServer = false;
       try {
         const pushRes = await pushAdminStoreToServer();
-        const resp = await fetch('/api/config/payment', {
+        const resp = await fetch(apiUrl('/api/config/payment'), {
           method: 'POST',
           headers: getAdminAuthHeaders(),
           cache: 'no-store',
@@ -5660,7 +5666,7 @@
       // (NO KHQR generation, NO ABA PayWay links, NO Bakong API)
       let serverManualSent = false;
       try {
-        const resp = await fetch('/api/orders/manual-create', {
+        const resp = await fetch(apiUrl('/api/orders/manual-create'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -5907,7 +5913,7 @@
       renderKhqrQrCode();
 
       try {
-        const resp = await fetch('/api/orders/create', {
+        const resp = await fetch(apiUrl('/api/orders/create'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -6163,7 +6169,7 @@
 
       khqrVerifyInFlight = true;
       try {
-        const resp = await fetch('/api/orders/verify', {
+        const resp = await fetch(apiUrl('/api/orders/verify'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
