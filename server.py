@@ -78,6 +78,13 @@ PUBLIC_BASE_URL = (
     or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 ).rstrip("/")
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*").strip() or "*"
+DEFAULT_EXT_API_URL = os.environ.get("EXT_API_URL", "").strip()
+DEFAULT_EXT_API_KEY = os.environ.get("EXT_API_KEY", "").strip()
+DEFAULT_EXT_API_AUTH = (os.environ.get("EXT_API_AUTH", "x-api-key").strip().lower() or "x-api-key")
+try:
+    DEFAULT_GLOBAL_PROFIT_USD = round(max(0.0, float(os.environ.get("GLOBAL_PROFIT_USD", "0.75") or "0.75")), 2)
+except (ValueError, TypeError):
+    DEFAULT_GLOBAL_PROFIT_USD = 0.75
 
 DB_LOCK = threading.Lock()
 _CONN: Optional[sqlite3.Connection] = None
@@ -176,11 +183,25 @@ def init_db() -> None:
             "last_cb_update_id": "0",
             "aba_pay_link": DEFAULT_ABA_PAY_LINK,
             "admin_pin": DEFAULT_ADMIN_PIN,
+            "ext_api_url": DEFAULT_EXT_API_URL,
+            "ext_api_key": DEFAULT_EXT_API_KEY,
+            "ext_api_auth": DEFAULT_EXT_API_AUTH,
+            "global_profit_usd": f"{DEFAULT_GLOBAL_PROFIT_USD:.2f}",
         }
         for k, v in defaults.items():
             conn.execute(
                 "INSERT OR IGNORE INTO app_config (key, value) VALUES (?, ?)",
                 (k, v),
+            )
+        if DEFAULT_EXT_API_URL:
+            conn.execute(
+                "UPDATE app_config SET value = ? WHERE key = 'ext_api_url' AND TRIM(value) = ''",
+                (DEFAULT_EXT_API_URL,),
+            )
+        if DEFAULT_EXT_API_KEY:
+            conn.execute(
+                "UPDATE app_config SET value = ? WHERE key = 'ext_api_key' AND TRIM(value) = ''",
+                (DEFAULT_EXT_API_KEY,),
             )
         # Migrate legacy store_admin_pin into admin_pin if previously customized
         legacy_pin_row = conn.execute(
@@ -1470,10 +1491,22 @@ _EXT_CATEGORY_META: Dict[str, Dict[str, str]] = {
         "badgeClass": "bg-sky-50 text-sky-700 border-sky-200",
         "tileBg": "bg-slate-50/80",
     },
+    "creative": {
+        "tag": "CREATIVE",
+        "accent": "from-violet-500 to-indigo-500",
+        "badgeClass": "bg-violet-50 text-violet-700 border-violet-200",
+        "tileBg": "bg-slate-50/80",
+    },
+    "entertainment": {
+        "tag": "ENTERTAINMENT",
+        "accent": "from-rose-500 to-pink-500",
+        "badgeClass": "bg-rose-50 text-rose-700 border-rose-200",
+        "tileBg": "bg-slate-50/80",
+    },
     "account": {
         "tag": "ACCOUNT",
-        "accent": "from-violet-500 to-fuchsia-500",
-        "badgeClass": "bg-violet-50 text-violet-700 border-violet-200",
+        "accent": "from-amber-500 to-orange-500",
+        "badgeClass": "bg-amber-50 text-amber-700 border-amber-200",
         "tileBg": "bg-slate-50/80",
     },
     "vpn": {
@@ -1489,6 +1522,128 @@ _EXT_CATEGORY_META: Dict[str, Dict[str, str]] = {
         "tileBg": "bg-slate-50/80",
     },
 }
+
+_BRAND_LOGO_RULES: List[Tuple[Tuple[str, ...], str, str, str]] = [
+    (("chatgpt", "gpt"), "assets/logos/chatgpt.svg", "ai", "CHATGPT"),
+    (("capcut",), "assets/capcut-pro.png", "creative", "CAPCUT"),
+    (("claude",), "assets/claude.png", "ai", "CLAUDE"),
+    (("codex",), "assets/codex.png", "ai", "CODEX"),
+    (("antigravity",), "assets/antigravity.png", "ai", "ANTIGRAVITY"),
+    (("gemini",), "assets/gemini-pro.jpg", "ai", "GEMINI"),
+    (("veo3", "veo 3"), "assets/logos/veo3.svg", "ai", "VEO3"),
+    (("grok",), "assets/logos/grok.svg", "ai", "GROK"),
+    (("kimi", "deepseek"), "assets/kimi-deepseek.png", "ai", "KIMI/DS"),
+    (("muse ai", "muse"), "assets/logos/muse-ai.svg", "ai", "MUSE AI"),
+    (("copilot",), "assets/logos/copilot.svg", "ai", "COPILOT"),
+    (("elevenreader", "elevenlabs"), "assets/logos/elevenreader.svg", "ai", "ELEVEN"),
+    (("cursor",), "assets/cursor.png", "ai", "CURSOR"),
+    (("canva",), "assets/logos/canva.svg", "creative", "CANVA"),
+    (("adobe express", "adobe"), "assets/logos/adobe-express.svg", "creative", "ADOBE"),
+    (("figma",), "assets/logos/figma.svg", "creative", "FIGMA"),
+    (("picsart",), "assets/logos/picsart.svg", "creative", "PICSART"),
+    (("alight motion",), "assets/logos/alight-motion.svg", "creative", "ALIGHT"),
+    (("spotify",), "assets/logos/spotify.svg", "entertainment", "SPOTIFY"),
+    (("netflix",), "assets/logos/netflix.svg", "entertainment", "NETFLIX"),
+    (("youtube",), "assets/logos/youtube.svg", "entertainment", "YOUTUBE"),
+    (("amazon prime", "prime video"), "assets/logos/amazon-prime.svg", "entertainment", "PRIME"),
+    (("crunchyroll",), "assets/logos/crunchyroll.svg", "entertainment", "CRUNCHY"),
+    (("nordvpn",), "assets/logos/nordvpn.svg", "vpn", "NORDVPN"),
+    (("expressvpn",), "assets/logos/expressvpn.svg", "vpn", "EXPRESSVPN"),
+    (("proton vpn", "protonvpn"), "assets/logos/proton-vpn.svg", "vpn", "PROTONVPN"),
+    (("surfshark",), "assets/logos/surfshark.svg", "vpn", "SURFSHARK"),
+    (("hma",), "assets/logos/hma-vpn.svg", "vpn", "HMA VPN"),
+    (("v2ray",), "assets/logos/v2ray.svg", "vpn", "V2RAY"),
+    (("windows",), "assets/logos/windows.svg", "key", "WINDOWS"),
+    (("microsoft 365", "office"), "assets/logos/microsoft-365.svg", "key", "MS 365"),
+    (("jetbrains",), "assets/logos/jetbrains.svg", "key", "JETBRAINS"),
+    (("telegram",), "assets/logos/telegram.svg", "account", "TELEGRAM"),
+    (("ilovepdf",), "assets/logos/ilovepdf.svg", "account", "ILOVEPDF"),
+    (("notion",), "assets/logos/notion.svg", "account", "NOTION"),
+    (("edx",), "assets/logos/edx.svg", "account", "EDX"),
+    (("udemy",), "assets/logos/udemy.svg", "account", "UDEMY"),
+    (("coursera",), "assets/logos/coursera.svg", "account", "COURSERA"),
+    (("duolingo",), "assets/logos/duolingo.svg", "account", "DUOLINGO"),
+    (("scribd",), "assets/logos/scribd.svg", "account", "SCRIBD"),
+    (("zoom",), "assets/logos/zoom.svg", "account", "ZOOM"),
+    (("gmail",), "assets/logos/gmail.svg", "account", "GMAIL"),
+    (("tradingview",), "assets/logos/tradingview.svg", "account", "TRADINGVIEW"),
+    (("car parking",), "assets/logos/car-parking.svg", "account", "CAR PARKING"),
+]
+
+
+def _match_brand_asset(product_name: str) -> Tuple[str, str, str]:
+    """Return (local_logo_path, inferred_category, short_label) for a product name."""
+    low = str(product_name or "").strip().lower()
+    for keywords, logo_path, cat, label in _BRAND_LOGO_RULES:
+        if any(k in low for k in keywords):
+            return logo_path, cat, label
+    first_tok = re.sub(r"[^A-Za-z0-9]+", "", str(product_name or "ITEM").split()[0] if str(product_name or "").split() else "ITEM")
+    return "", "account", (first_tok or "ITEM").upper()[:12]
+
+
+def _parse_reseller_description(desc: str, fallback_name: str) -> Tuple[str, List[str], List[str], str, str]:
+    """Split bilingual reseller descriptions into (summary, features, how_to_use, warranty_full, warranty_tag)."""
+    lines = [ln.strip() for ln in str(desc or "").splitlines() if ln.strip()]
+    summary = fallback_name
+    features: List[str] = []
+    how_to: List[str] = []
+    warranty_lines: List[str] = []
+    section = "intro"
+
+    for ln in lines:
+        low = ln.lower()
+        if "how to" in low or "របៀប" in ln or ln.startswith("📖"):
+            section = "howto"
+            continue
+        if "warranty" in low or "ការធានា" in ln or ln.startswith("🛡️"):
+            if ln.startswith("🛡️") and ":" in ln and len(ln.split(":", 1)[1].strip()) > 2:
+                warranty_lines.append(ln.split(":", 1)[1].strip())
+            section = "warranty"
+            continue
+        if "features" in low or "អត្ថប្រយោជន៍" in ln or "លក្ខណៈពិសេស" in ln:
+            section = "features"
+            continue
+
+        clean = ln.lstrip("•-*✦ \t").strip()
+        if not clean:
+            continue
+        if section == "intro":
+            if summary == fallback_name:
+                summary = clean
+            else:
+                features.append(clean)
+        elif section == "features":
+            features.append(clean)
+        elif section == "howto":
+            how_to.append(re.sub(r"^\d+\.\s*", "", clean))
+        elif section == "warranty":
+            warranty_lines.append(clean)
+
+    warranty_full = " • ".join(warranty_lines[:2]) if warranty_lines else "Full Warranty"
+    w_tag = "Full Warranty"
+    low_all = (fallback_name + " " + warranty_full).lower()
+    if "no warranty" in low_all or "គ្មានការធានា" in low_all:
+        w_tag = "No Warranty"
+    elif "1 hour" in low_all or "1 ម៉ោង" in low_all:
+        w_tag = "1H Login Check"
+    elif "24" in low_all and ("hour" in low_all or "ម៉ោង" in low_all) or "1-day" in low_all or "1 day" in low_all:
+        w_tag = "24H Warranty"
+    elif "2-day" in low_all or "2 day" in low_all:
+        w_tag = "2D Warranty"
+    elif "3-day" in low_all or "3 day" in low_all or "72 hour" in low_all or "3 ថ្ងៃ" in low_all:
+        w_tag = "3D Warranty"
+    elif "5 day" in low_all or "5d" in low_all:
+        w_tag = "5D Warranty"
+    elif "7 day" in low_all or "7d" in low_all:
+        w_tag = "7D Warranty"
+    elif "25d" in low_all or "25 day" in low_all:
+        w_tag = "25D Warranty"
+    elif "30-day" in low_all or "30 day" in low_all or "1m" in low_all or "1 month" in low_all or "1 ខែ" in low_all:
+        w_tag = "1M Warranty"
+    elif "1 year" in low_all or "12 month" in low_all or "1y" in low_all:
+        w_tag = "1Y Warranty"
+
+    return summary, features[:6], how_to[:6], warranty_full, w_tag
 
 
 def _parse_price_number(val: Any) -> Optional[float]:
@@ -1572,10 +1727,11 @@ def _is_blocked_sensitive_path(raw_path: str) -> bool:
 def _get_global_profit_usd() -> float:
     """Read persisted global fixed profit markup (+ $ USD) from SQLite app_config."""
     try:
-        val = float(get_config("global_profit_usd", "0") or "0")
+        raw = get_config("global_profit_usd", "")
+        val = float(raw) if raw != "" else DEFAULT_GLOBAL_PROFIT_USD
         return round(max(0.0, min(10000.0, val)), 2)
     except (ValueError, TypeError):
-        return 0.0
+        return DEFAULT_GLOBAL_PROFIT_USD
 
 
 def _get_store_version() -> int:
@@ -1641,20 +1797,24 @@ def _apply_profit_to_products_list(products: List[Dict[str, Any]], profit_usd: f
     return products
 
 
-def _normalize_ext_category(raw_cat: Any) -> str:
-    """Map external category/type strings into Tubstore's 4 store tabs."""
+def _normalize_ext_category(raw_cat: Any, fallback_cat: str = "ai") -> str:
+    """Map external category/type strings into Tubstore's 6 store tabs."""
     s = str(raw_cat or "").strip().lower()
     if not s:
-        return "ai"
+        return fallback_cat or "ai"
     if any(k in s for k in ("vpn", "proxy", "v2ray", "tunnel", "network")):
         return "vpn"
     if any(k in s for k in ("key", "license", "cdkey", "windows", "office", "software", "serial")):
         return "key"
-    if any(k in s for k in ("account", "acc", "entertain", "stream", "creative", "video", "design", "music", "game", "social", "netflix", "spotify", "canva", "capcut", "youtube", "telegram")):
+    if any(k in s for k in ("creative", "design", "video", "edit", "canva", "capcut", "adobe", "figma", "picsart")):
+        return "creative"
+    if any(k in s for k in ("entertain", "stream", "music", "movie", "netflix", "spotify", "youtube", "prime", "crunchy")):
+        return "entertainment"
+    if any(k in s for k in ("account", "acc", "edu", "game", "social", "telegram")):
         return "account"
     if any(k in s for k in ("ai", "gpt", "gemini", "claude", "llm", "bot", "tool")):
         return "ai"
-    return "ai"
+    return fallback_cat or "ai"
 
 
 def _extract_raw_product_list(raw_data: Any) -> List[Dict[str, Any]]:
@@ -1745,8 +1905,13 @@ def normalize_external_products(
             or item.get("desc")
             or name
         )
-        desc_km = str(raw_desc_km).strip()
-        desc_en = str(raw_desc_en).strip()
+        parsed_summary, parsed_feats, parsed_howto, parsed_warranty_full, parsed_w_tag = _parse_reseller_description(
+            str(raw_desc_km), name
+        )
+        desc_km = parsed_summary if len(str(raw_desc_km)) > 180 else str(raw_desc_km).strip()
+        desc_en = parsed_summary if len(str(raw_desc_en)) > 180 else str(raw_desc_en).strip()
+
+        matched_logo, matched_cat, matched_short = _match_brand_asset(name)
 
         raw_image = (
             item.get("image")
@@ -1756,14 +1921,18 @@ def normalize_external_products(
             or item.get("thumbnail")
             or item.get("photo")
             or item.get("img")
+            or matched_logo
             or ""
         )
         image_url = str(raw_image).strip()
 
-        category = _normalize_ext_category(item.get("category") or item.get("type") or item.get("group"))
+        category = _normalize_ext_category(
+            item.get("category") or item.get("type") or item.get("group"),
+            fallback_cat=matched_cat,
+        )
         cat_meta = _EXT_CATEGORY_META.get(category, _EXT_CATEGORY_META["ai"])
 
-        # Stock / availability normalization
+        # Stock / availability normalization (supports reseller API is_in_stock + manual delivery)
         raw_stock = item.get("stockCount")
         if raw_stock is None:
             raw_stock = item.get("stock")
@@ -1776,9 +1945,13 @@ def normalize_external_products(
 
         raw_in_stock = item.get("inStock")
         if raw_in_stock is None:
+            raw_in_stock = item.get("is_in_stock")
+        if raw_in_stock is None:
             raw_in_stock = item.get("in_stock")
         if raw_in_stock is None:
             raw_in_stock = item.get("available")
+
+        delivery_type = str(item.get("delivery_type") or "").strip().lower()
 
         if isinstance(raw_stock, bool):
             stock_count = 99 if raw_stock else 0
@@ -1793,19 +1966,24 @@ def normalize_external_products(
             stock_count = 99
 
         if isinstance(raw_in_stock, bool):
-            in_stock = raw_in_stock and stock_count > 0
+            if raw_in_stock and stock_count == 0 and delivery_type == "manual":
+                # Manual on-demand reseller items have stock=0 while is_in_stock=true
+                in_stock = True
+                stock_count = 10
+            else:
+                in_stock = raw_in_stock and stock_count > 0
         else:
             in_stock = stock_count > 0
 
-        features_km = _extract_string_list(item.get("featuresKm") or item.get("features") or item.get("highlights"))
-        features_en = _extract_string_list(item.get("featuresEn") or item.get("features") or item.get("highlights"))
+        features_km = _extract_string_list(item.get("featuresKm") or item.get("features") or item.get("highlights")) or parsed_feats
+        features_en = _extract_string_list(item.get("featuresEn") or item.get("features") or item.get("highlights")) or parsed_feats
         if not features_km:
             features_km = [desc_km]
         if not features_en:
             features_en = [desc_en]
 
-        how_to_km = _extract_string_list(item.get("howToUseKm") or item.get("howToUse") or item.get("instructions"))
-        how_to_en = _extract_string_list(item.get("howToUseEn") or item.get("howToUse") or item.get("instructions"))
+        how_to_km = _extract_string_list(item.get("howToUseKm") or item.get("howToUse") or item.get("instructions")) or parsed_howto
+        how_to_en = _extract_string_list(item.get("howToUseEn") or item.get("howToUse") or item.get("instructions")) or parsed_howto
         if not how_to_km:
             how_to_km = [
                 "ជ្រើសរើសកញ្ចប់ដែលអ្នកចង់ទិញ រួចចុចបញ្ជាទិញ",
@@ -1832,12 +2010,16 @@ def normalize_external_products(
                 if not isinstance(pl, dict):
                     continue
                 p_price = _parse_price_number(
-                    pl.get("price")
-                    if pl.get("price") is not None
+                    pl.get("reseller_price")
+                    if pl.get("reseller_price") is not None
                     else (
-                        pl.get("price_usd")
-                        if pl.get("price_usd") is not None
-                        else (pl.get("sale_price") if pl.get("sale_price") is not None else pl.get("amount"))
+                        pl.get("price")
+                        if pl.get("price") is not None
+                        else (
+                            pl.get("price_usd")
+                            if pl.get("price_usd") is not None
+                            else (pl.get("sale_price") if pl.get("sale_price") is not None else pl.get("amount"))
+                        )
                     )
                 )
                 if p_price is None:
@@ -1847,7 +2029,11 @@ def normalize_external_products(
                 p_orig_raw = _parse_price_number(
                     pl.get("origPrice")
                     if pl.get("origPrice") is not None
-                    else (pl.get("originalPrice") if pl.get("originalPrice") is not None else pl.get("original_price"))
+                    else (
+                        pl.get("originalPrice")
+                        if pl.get("originalPrice") is not None
+                        else (pl.get("original_price") if pl.get("original_price") is not None else pl.get("retail_price"))
+                    )
                 )
                 p_label_km = str(
                     pl.get("labelKm") or pl.get("label") or pl.get("name") or pl.get("title") or pl.get("duration") or f"Plan {p_idx + 1}"
@@ -1875,23 +2061,37 @@ def normalize_external_products(
                     "features": _extract_string_list(pl.get("features")) or features_km,
                     "howToUse": _extract_string_list(pl.get("howToUse")) or how_to_km,
                 }
-                if p_orig_raw is not None and p_orig_raw > p_price:
-                    base_orig_after_pct = _apply_markup(p_orig_raw, markup_pct, 0.0)
-                    plan_obj["baseOrigPrice"] = base_orig_after_pct
-                    plan_obj["origPrice"] = _apply_markup(p_orig_raw, markup_pct, profit_usd)
+                if p_orig_raw is not None and p_orig_raw > final_price:
+                    plan_obj["baseOrigPrice"] = round(max(base_after_pct + 0.01, p_orig_raw - profit_usd), 2)
+                    plan_obj["origPrice"] = round(p_orig_raw, 2)
                 plans.append(plan_obj)
 
         if not plans:
-            single_price = _parse_price_number(
-                item.get("price")
-                if item.get("price") is not None
+            retail_p = _parse_price_number(item.get("retail_price"))
+            reseller_p = _parse_price_number(item.get("reseller_price"))
+            # Guard against supplier $999 out-of-stock sentinel when retail_price is normal
+            if reseller_p is not None and reseller_p >= 500 and retail_p is not None and 0 < retail_p < reseller_p:
+                reseller_p = retail_p
+
+            # Use retail_price as base price (matches storefront prices), falling back to reseller_price / price
+            single_price = (
+                retail_p
+                if (retail_p is not None and retail_p > 0)
                 else (
-                    item.get("price_usd")
-                    if item.get("price_usd") is not None
-                    else (
-                        item.get("sale_price")
-                        if item.get("sale_price") is not None
-                        else (item.get("amount") if item.get("amount") is not None else item.get("cost"))
+                    reseller_p
+                    if reseller_p is not None
+                    else _parse_price_number(
+                        item.get("price")
+                        if item.get("price") is not None
+                        else (
+                            item.get("price_usd")
+                            if item.get("price_usd") is not None
+                            else (
+                                item.get("sale_price")
+                                if item.get("sale_price") is not None
+                                else (item.get("amount") if item.get("amount") is not None else item.get("cost"))
+                            )
+                        )
                     )
                 )
             )
@@ -1902,34 +2102,46 @@ def normalize_external_products(
             s_orig_raw = _parse_price_number(
                 item.get("origPrice")
                 if item.get("origPrice") is not None
-                else (item.get("originalPrice") if item.get("originalPrice") is not None else item.get("original_price"))
+                else (
+                    item.get("originalPrice")
+                    if item.get("originalPrice") is not None
+                    else item.get("original_price")
+                )
             )
-            duration_lbl = str(item.get("duration") or item.get("period") or "Standard").strip()
+            duration_lbl = str(item.get("duration") or item.get("period") or "").strip()
+            if not duration_lbl:
+                dm = re.search(r"(\d+\s*(?:Months?|Month|Years?|Year|Days?|Day|M|Y|D|ខែ|ឆ្នាំ|ថ្ងៃ)|Lifetime|100M|50M|10M|31B|2B|1B)", name, re.I)
+                duration_lbl = dm.group(1) if dm else ("Instant" if delivery_type == "instant" else "Standard")
             single_plan: Dict[str, Any] = {
                 "id": f"{prod_id}-p1",
                 "shortKm": duration_lbl[:28],
                 "shortEn": duration_lbl[:28],
-                "labelKm": f"{name} ({duration_lbl})" if duration_lbl != "Standard" else "Standard Plan",
-                "labelEn": f"{name} ({duration_lbl})" if duration_lbl != "Standard" else "Standard Plan",
+                "labelKm": name,
+                "labelEn": name,
                 "basePrice": base_after_pct,
                 "price": final_price,
                 "stock": stock_count,
+                "warranty": parsed_w_tag,
                 "features": features_km,
                 "howToUse": how_to_km,
             }
+            if reseller_p is not None:
+                single_plan["resellerCost"] = round(reseller_p, 2)
             if s_orig_raw is not None and s_orig_raw > single_price:
                 base_orig_after_pct = _apply_markup(s_orig_raw, markup_pct, 0.0)
                 single_plan["baseOrigPrice"] = base_orig_after_pct
                 single_plan["origPrice"] = _apply_markup(s_orig_raw, markup_pct, profit_usd)
             plans = [single_plan]
 
-        badge_text = str(item.get("badge") or ("🔌 SYNCED" if in_stock else "OUT OF STOCK")).strip()
-        warranty_tag = str(item.get("warrantyTag") or item.get("warranty") or "Full Warranty").strip()
-        short_label = str(item.get("shortLabel") or name.split()[0]).strip().upper()[:14]
+        default_badge = "⚡ ភ្លាមៗ" if (in_stock and delivery_type == "instant") else ("✨ ស្តុកថ្មី" if in_stock else "អស់ស្តុក")
+        badge_text = str(item.get("badge") or default_badge).strip()
+        warranty_tag = str(item.get("warrantyTag") or item.get("warranty") or parsed_w_tag).strip()
+        short_label = str(item.get("shortLabel") or matched_short).strip().upper()[:14]
 
         normalized.append(
             {
-                "id": prod_id,
+                "id": f"r1-{prod_id}" if str(prod_id).isdigit() else prod_id,
+                "resellerId": item.get("id"),
                 "source": "external_api",
                 "shortLabel": short_label,
                 "categoryTag": cat_meta["tag"],
@@ -1937,9 +2149,10 @@ def normalize_external_products(
                 "category": category,
                 "stockCount": stock_count,
                 "inStock": in_stock,
+                "deliveryType": delivery_type or "instant",
                 "warrantyTag": warranty_tag,
                 "badge": badge_text,
-                "badgeEn": str(item.get("badgeEn") or badge_text).strip(),
+                "badgeEn": str(item.get("badgeEn") or ("⚡ Instant" if delivery_type == "instant" else ("In Stock" if in_stock else "Out of Stock"))).strip(),
                 "badgeClass": cat_meta["badgeClass"],
                 "tileBg": cat_meta["tileBg"],
                 "iconColor": "",
@@ -1950,8 +2163,8 @@ def normalize_external_products(
                 "featuresEn": features_en,
                 "howToUseKm": how_to_km,
                 "howToUseEn": how_to_en,
-                "warrantyKm": f"ការធានា (WARRANTY): {warranty_tag}",
-                "warrantyEn": f"WARRANTY: {warranty_tag}",
+                "warrantyKm": f"ការធានា (WARRANTY): {parsed_warranty_full}",
+                "warrantyEn": f"WARRANTY: {parsed_warranty_full}",
                 "contactLabelKm": "Telegram @Username ឬ Email (Required):",
                 "contactLabelEn": "Telegram @Username or Email (Required):",
                 "contactHintKm": "Admin នឹងផ្ញើគណនី / ទំនិញជូនទៅកាន់ទំនាក់ទំនងនេះភ្លាមៗ!",

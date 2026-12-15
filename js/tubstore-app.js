@@ -362,13 +362,14 @@
       } catch (e) {}
     }
 
-    const CATALOG_SEED_VERSION = '20261211_40items_v1';
+    const CATALOG_SEED_VERSION = '20261215_retail_72items_plus075';
+    const DEFAULT_GLOBAL_PROFIT_USD = 0.75;
 
     function loadGlobalProfitUsd() {
       const raw = safeReadRaw(sKey('global_profit_usd'), null);
-      if (raw === null || raw === '') return 0;
+      if (raw === null || raw === '') return DEFAULT_GLOBAL_PROFIT_USD;
       const num = parseFloat(raw);
-      return Number.isFinite(num) && num >= 0 ? Number(num.toFixed(2)) : 0;
+      return Number.isFinite(num) && num >= 0 ? Number(num.toFixed(2)) : DEFAULT_GLOBAL_PROFIT_USD;
     }
 
     function ensurePlanBasePrices(productsList) {
@@ -420,14 +421,15 @@
     }
 
     function loadSavedProducts() {
-      const savedProfit = loadGlobalProfitUsd();
       const currentSeedVer = safeReadRaw(sKey('catalog_seed_version'), null);
       if (currentSeedVer !== CATALOG_SEED_VERSION) {
-        const seeded = applyProfitMarkupToProducts(cloneDefaultProducts(), savedProfit);
+        safeWriteLS(sKey('global_profit_usd'), DEFAULT_GLOBAL_PROFIT_USD.toFixed(2));
+        const seeded = applyProfitMarkupToProducts(cloneDefaultProducts(), DEFAULT_GLOBAL_PROFIT_USD);
         safeWriteLS(sKey('catalog_seed_version'), CATALOG_SEED_VERSION);
         safeWriteLS(sKey('products'), JSON.stringify(seeded));
         return seeded;
       }
+      const savedProfit = loadGlobalProfitUsd();
       const raw = safeReadRaw(sKey('products'), 'nexus_products');
       if (raw === null) {
         return applyProfitMarkupToProducts(cloneDefaultProducts(), savedProfit);
@@ -572,9 +574,9 @@
       restockAlerts: safeReadJSON(uKey('restock_alerts'), 'nexus_restock_alerts', []),
       walletBalance: loadSavedNumber('wallet_balance', 'nexus_wallet_balance', 0, true),
       deposits: safeReadJSON(uKey('deposits'), 'nexus_deposits', []),
+      products: loadSavedProducts(),
       globalProfitUsd: loadGlobalProfitUsd(),
       storeVersion: parseInt(safeReadRaw(sKey('store_version'), null) || '0', 10) || 0,
-      products: loadSavedProducts(),
       cart: safeReadJSON(uKey('cart'), 'nexus_cart', []),
       orders: safeReadJSON(uKey('orders'), 'nexus_orders', []),
       points: loadSavedNumber('points', 'nexus_points', 120, false),
